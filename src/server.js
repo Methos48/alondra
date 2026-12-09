@@ -2,7 +2,7 @@ import http from 'node:http';
 import { WebSocketServer } from 'ws';
 import { Games } from './games.js';
 
-const USERNAME = /^[A-Za-z0-9_]{3,20}$/;
+const USERNAME = /^[A-Za-z0-9_]{1,20}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const MAX_BODY = 16384;
 
@@ -41,7 +41,7 @@ function readBody(req) {
 
 function credentials(body) {
   return typeof body.username === 'string' && USERNAME.test(body.username) &&
-    typeof body.password === 'string' && body.password.length >= 8 && body.password.length <= 128 &&
+    typeof body.password === 'string' && body.password.length >= 1 && body.password.length <= 128 &&
     Buffer.byteLength(body.password, 'utf8') <= 512;
 }
 
@@ -77,7 +77,7 @@ export function createServer(db, options = {}) {
       if (req.method === 'POST' && (path === '/register' || path === '/login')) {
         if (!rateAllowed(req)) return reply(res, 429, { error: 'Demasiados intentos; inténtalo más tarde' });
         const body = await readBody(req);
-        if (!credentials(body)) return reply(res, 400, { error: 'Usuario: 3 a 20 letras, números o guion bajo; contraseña: 8 a 128 caracteres' });
+        if (!credentials(body)) return reply(res, 400, { error: 'Usuario: 1 a 20 letras, números o guion bajo; contraseña: 1 a 128 caracteres' });
         if (path === '/register') {
           const user = await db.register(body.username, body.password);
           if (!user) return reply(res, 409, { error: 'Nombre de usuario no disponible' });
