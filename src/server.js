@@ -12,7 +12,7 @@ function reply(res, status, data) {
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS'
   });
   res.end(JSON.stringify(data));
 }
@@ -73,7 +73,7 @@ export function createServer(db, options = {}) {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
       if (req.method === 'OPTIONS') return reply(res, 204, {});
-      if (req.method === 'GET' && path === '/health') return reply(res, 200, { ok: true });
+      if ((req.method === 'GET' || req.method === 'HEAD') && path === '/health') return reply(res, 200, { ok: true });
       if (req.method === 'POST' && (path === '/register' || path === '/login')) {
         if (!rateAllowed(req)) return reply(res, 429, { error: 'Demasiados intentos; inténtalo más tarde' });
         const body = await readBody(req);
