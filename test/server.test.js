@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import crypto from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,11 +10,319 @@ import { test } from 'node:test';
 import WebSocket from 'ws';
 import { Database } from '../src/db.js';
 import { createServer } from '../src/server.js';
+import { Games } from '../src/games.js';
+import { Board } from '../build/board.js';
+import { Battle, makeHeroState } from '../build/battle.js';
+import { Rng } from '../build/util.js';
 
 const team = [
   { id: 'eira', lvl: 1, sk: [0, 0, 0] },
   { id: 'aodh', lvl: 1, sk: [0, 0, 0] }
 ];
+
+test('Combate sortea todas las parejas desde tres inscritos y conserva al jugador impar', async () => {
+  const games = new Games({ recordMatch() {} }, { combatDrawMs: 30000 });
+  clearInterval(games.timer);
+  const messages = Array.from({ length: 5 }, () => []);
+  const players = messages.map((_, id) => ({ id, username: `Cola${id}` }));
+  players.forEach((user, i) => games.connections.set(user.id, {
+    user, socket: { readyState: 1, bufferedAmount: 0, send: data => messages[i].push(JSON.parse(data)) }
+  }));
+  const join = player => games.joinCombat(player, { heroes: team, field: 0 });
+  join(players[0]); join(players[1]);
+  assert.equal(games.combatDrawAt, null);
+  const before = performance.now();
+  join(players[2]);
+  const drawAt = games.combatDrawAt;
+  assert.ok(drawAt >= before + 30000 && drawAt <= performance.now() + 30000);
+  join(players[3]); join(players[4]);
+  assert.equal(games.combatDrawAt, drawAt);
+  games.tick();
+  assert.equal(games.matches.size, 0);
+  games.combatDrawAt = performance.now() - 1;
+  games.tick();
+  assert.equal(games.matches.size, 2);
+  assert.equal(games.combatQueue.size, 1);
+  assert.equal(games.combatDrawAt, null);
+  const matched = [...games.matches.values()].flatMap(match => match.players.map(player => player.id));
+  assert.equal(new Set(matched).size, 4);
+  assert.equal(matched.includes([...games.combatQueue.keys()][0]), false);
+  assert.ok([...games.matches.values()].every(match => match.mode === 'ranked'));
+  const forbidden = [...games.matches.values()][0];
+  forbidden.battle.finish('win');
+  await games.saveResult(forbidden, performance.now());
+  games.sendRematch(forbidden.players[0], { id: forbidden.id });
+  assert.equal(messages[forbidden.players[0].id].at(-1).type, 'error');
+  const left = [...games.combatQueue.values()][0].user;
+  games.leaveCombat(left);
+  assert.equal(games.combatQueue.size, 0);
+  assert.equal(messages[left.id].at(-1).type, 'combat.left');
+});
+
+test('quien quedó sin pareja participa obligatoriamente en el siguiente sorteo', t => {
+  let secondDraw = false;
+  t.mock.method(crypto, 'randomInt', (min, max) => {
+    if (max !== undefined) return min;
+    return secondDraw && min === 3 ? 0 : min - 1;
+  });
+  syncBuiltinESMExports();
+  try {
+    const games = new Games({});
+    clearInterval(games.timer);
+    const players = Array.from({ length: 5 }, (_, id) => ({ id, username: `Cola${id}` }));
+    players.forEach(user => games.connections.set(user.id, {
+      user, socket: { readyState: 1, bufferedAmount: 0, send() {} }
+    }));
+    const join = user => games.joinCombat(user, { heroes: team, field: 0 });
+    players.slice(0, 3).forEach(join);
+    games.combatDrawAt = performance.now() - 1;
+    games.tick();
+    const waiting = [...games.combatQueue.keys()][0];
+    assert.equal(waiting, 2);
+    players.slice(3).forEach(join);
+    secondDraw = true;
+    games.combatDrawAt = performance.now() - 1;
+    games.tick();
+    assert.equal(games.combatQueue.has(waiting), false);
+    assert.ok([...games.matches.values()].some(match => match.players.some(player => player.id === waiting)));
+    assert.equal(games.combatQueue.size, 1);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Combate limita la tanda a 400 inscritos y reinicia el reloj si quedan menos de tres', () => {
+  const games = new Games({});
+  clearInterval(games.timer);
+  const players = Array.from({ length: 401 }, (_, id) => ({ id, username: `Cola${id}` }));
+  let last;
+  players.forEach(user => games.connections.set(user.id, {
+    user, socket: { readyState: 1, bufferedAmount: 0, send: data => { if (user.id === 400) last = JSON.parse(data); } }
+  }));
+  for (const player of players.slice(0, 3)) games.joinCombat(player, { heroes: team, field: 0 });
+  assert.notEqual(games.combatDrawAt, null);
+  games.removeCombat(players[2]);
+  assert.equal(games.combatDrawAt, null);
+  for (const player of players.slice(2)) games.joinCombat(player, { heroes: team, field: 0 });
+  assert.equal(games.combatQueue.size, 400);
+  assert.equal(last.type, 'error');
+  assert.match(last.message, /llena/);
+  games.combatDrawAt = performance.now() - 1;
+  games.tick();
+  assert.equal(games.matches.size, 200);
+  assert.equal(games.combatQueue.size, 0);
+  assert.equal(games.combatDrawAt, null);
+});
+
+test('no se puede salir de una pareja después de vencido el plazo del sorteo', () => {
+  const games = new Games({});
+  clearInterval(games.timer);
+  const messages = [];
+  const players = Array.from({ length: 4 }, (_, id) => ({ id, username: `Cola${id}` }));
+  players.forEach(user => games.connections.set(user.id, {
+    user, socket: { readyState: 1, bufferedAmount: 0, send: data => {
+      if (user.id === 0) messages.push(JSON.parse(data));
+    } }
+  }));
+  players.forEach(user => games.joinCombat(user, { heroes: team, field: 0 }));
+  games.combatDrawAt = performance.now() - 1;
+  games.leaveCombat(players[0]);
+  assert.equal(games.matches.size, 2);
+  assert.match(messages.at(-1).message, /ya terminó/);
+});
+
+test('la revancha requiere la aceptación de todos y conserva equipos y héroes', async () => {
+  for (const count of [2, 4]) {
+    const games = new Games({ recordMatch() {}, recordTeamMatch() {} });
+    clearInterval(games.timer);
+    const players = Array.from({ length: count }, (_, id) => ({ id, username: `J${id}` }));
+    const messages = players.map(() => []);
+    players.forEach((user, i) => games.connections.set(user.id, {
+      user, socket: { readyState: 1, bufferedAmount: 0, send: data => messages[i].push(JSON.parse(data)) }
+    }));
+    const cfg = name => ({ name, level: 1, clan: 'Clan', heroes: [makeHeroState('eira', 2), makeHeroState('aodh')] });
+    const configs = players.map(player => cfg(player.username));
+    const battle = new Battle(configs[0], configs[1], 0, 1, count === 4 ? [configs[2], configs[3]] : undefined);
+    battle.finish('win');
+    const match = { id: 'anterior', mode: count === 4 ? 'team' : 'solo', field: 0, players, battle };
+    games.matches.set(match.id, match);
+    await games.saveResult(match, performance.now());
+    games.sendRematch(players[0], { id: match.id });
+    const request = messages[0].find(message => message.type === 'rematch.request');
+    assert.ok(request);
+    assert.equal(messages[1].find(message => message.type === 'rematch.request').incoming, true);
+    for (let i = 1; i < count; i++) {
+      games.acceptRematch(players[i], { id: request.id });
+      if (i < count - 1) assert.equal(games.matches.size, 0);
+    }
+    const next = [...games.matches.values()][0];
+    assert.equal(next.players.length, count);
+    assert.deepEqual(next.players.map(player => player.id), players.map(player => player.id));
+    assert.equal(next.battle.sides[0].heroes[0].lvl, 2);
+    assert.notEqual(next.id, match.id);
+  }
+});
+
+test('se cancela la revancha si alguien la rechaza o se desconecta', async () => {
+  const games = new Games({ recordMatch() {} });
+  clearInterval(games.timer);
+  const players = [0, 1].map(id => ({ id, username: `J${id}` }));
+  const messages = [[], []];
+  const sockets = players.map((user, i) => ({ readyState: 1, bufferedAmount: 0, send: data => messages[i].push(JSON.parse(data)) }));
+  players.forEach((user, i) => games.connections.set(user.id, { user, socket: sockets[i] }));
+  const cfg = name => ({ name, level: 1, clan: 'Clan', heroes: [makeHeroState('eira'), makeHeroState('aodh')] });
+  const match = { id: 'anterior', field: 0, players, battle: new Battle(cfg('J0'), cfg('J1'), 0) };
+  await games.saveResult(match, performance.now());
+  games.sendRematch(players[0], { id: match.id });
+  games.declineRematch(players[1], { id: messages[0].at(-1).id });
+  assert.equal(games.rematches.size, 0);
+  assert.match(messages[0].at(-1).reason, /rechazó/);
+  games.sendRematch(players[0], { id: match.id });
+  games.disconnect(players[1], sockets[1]);
+  assert.equal(games.rematches.size, 0);
+  assert.match(messages[0].at(-1).reason, /desconectó/);
+  games.sendRematch(players[0], { id: match.id });
+  assert.equal(messages[0].at(-1).type, 'error');
+});
+
+test('en 2 vs 2 pierde el equipo cuyo plazo vence primero aunque un rival siga desconectado', () => {
+  let saved;
+  const games = new Games({ recordTeamMatch: (...args) => { saved = args; } });
+  clearInterval(games.timer);
+  const players = [0, 1, 2, 3].map(id => ({ id }));
+  const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [
+    makeHeroState('eira'), makeHeroState('aodh'),
+  ] });
+  const battle = new Battle(config('A'), config('B'), 0, 1, [config('C'), config('D')]);
+  battle.state = 'play';
+  games.matches.set('test', {
+    id: 'test', mode: 'team', players, battle, countdown: 0,
+    disconnected: new Map([[0, performance.now() - 1], [1, performance.now() + 10000]]),
+    events: [], finished: false, saving: false, nextRetry: 0, reason: 'normal', slides: new Map()
+  });
+  games.tick();
+  assert.equal(battle.result, 'lose');
+  assert.equal(saved[2], 'lose');
+  assert.equal(saved[3], 'disconnect');
+});
+
+test('el servidor conserva el poder, controla su recarga y la envía en el estado', () => {
+  const games = new Games({});
+  clearInterval(games.timer);
+  const player = { id: 1 }, opponent = { id: 2 };
+  const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [
+    makeHeroState('eira'), makeHeroState('aodh'),
+  ] });
+  const battle = new Battle(config('Uno'), config('Dos'), 0, 1);
+  battle.state = 'play';
+  const side = battle.sides[0];
+  side.board.mana = 2;
+  const messages = [];
+  games.connections.set(player.id, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = {
+    id: 'test', players: [player, opponent], slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), battle, events: []
+  };
+  games.matches.set(match.id, match);
+  const cast = () => games.action(player, { id: 'test', action: { type: 'cast', slot: 1 } });
+  cast();
+  assert.equal(battle.events.at(-1).why, 'maná');
+  side.board.mana = 10;
+  cast();
+  assert.deepEqual(side.staff, [[1, 2, 3], [1, 2, 3]]);
+  assert.equal(side.cooldowns[0][1], 5);
+  cast();
+  assert.equal(battle.events.at(-1).why, 'recarga');
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].cooldowns[0][1], 5);
+  assert.deepEqual(messages.at(-1).sides[0].staff, [[1, 2, 3], [1, 2, 3]]);
+  assert.deepEqual(messages.at(-1).sides[1].pendingPowers, [
+    { at: 1.1, power: { heroId: 'eira', idx: 1 } },
+  ]);
+  assert.equal(messages.at(-1).sides[1].board.time, 0);
+  battle.time = 5;
+  side.board.mana = 10;
+  cast();
+  assert.equal(side.cooldowns[0][1], 10);
+});
+
+test('el servidor procesa el arrastre continuo sin atravesar obstáculos ni continuar tras caer', () => {
+  const games = new Games({});
+  clearInterval(games.timer);
+  const player = { id: 1 }, opponent = { id: 2 };
+  const board = new Board(new Rng(1));
+  board.grid.fill(null);
+  const gem = board.newGem(), obstacle = board.newGem();
+  board.grid[board.idx(0, 9)] = gem;
+  board.grid[board.idx(4, 9)] = obstacle;
+  const messages = [];
+  games.connections.set(player.id, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  games.matches.set('test', {
+    id: 'test', players: [player, opponent], slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), battle: { state: 'play', sides: [{ board }, {}] }
+  });
+  const slide = (dragId, x, y, targetX) => games.action(player, {
+    id: 'test', action: { type: 'slide', x, y, targetX, dragId }
+  });
+  slide(1, 0, 9, 2);
+  assert.equal(board.at(2, 9), gem);
+  slide(1, 0, 9, 5);
+  assert.equal(board.at(3, 9), gem);
+  assert.equal(board.at(4, 9), obstacle);
+  slide(1, 0, 9, 1);
+  assert.equal(board.at(1, 9), gem);
+  slide(2, 1, 9, 0);
+  slide(1, 0, 9, 5);
+  assert.equal(board.at(0, 9), gem);
+
+  board.grid.fill(null);
+  board.grid[board.idx(0, 8)] = gem;
+  board.grid[board.idx(0, 9)] = board.newGem();
+  board.grid[board.idx(1, 9)] = board.newGem();
+  slide(3, 0, 8, 5);
+  assert.equal(board.at(2, 8), gem);
+  board.update(0.055);
+  assert.equal(board.at(2, 9), gem);
+  slide(3, 0, 8, 5);
+  assert.equal(board.at(2, 9), gem);
+  slide(4, 2, 9, 5);
+  assert.equal(board.at(5, 9), gem);
+  slide(5, 5, 9, 6);
+  assert.equal(messages.at(-1).message, 'Acción inválida');
+});
+
+test('el servidor confirma movimientos y transmite el mismo estado compacto a todos', () => {
+  const games = new Games({});
+  clearInterval(games.timer);
+  const players = Array.from({ length: 4 }, (_, id) => ({ id, username: `J${id}` }));
+  const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [
+    makeHeroState('eira'), makeHeroState('aodh'),
+  ] });
+  const battle = new Battle(config('0'), config('1'), 0, 1, [config('2'), config('3')]);
+  battle.state = 'play';
+  const board = battle.sides[0].board;
+  board.grid.fill(null);
+  board.grid[board.idx(0, 9)] = board.newGem('fuego');
+  const sent = players.map(() => []);
+  players.forEach((user, i) => games.connections.set(user.id, {
+    socket: { readyState: 1, bufferedAmount: 0, send: data => sent[i].push(data) }
+  }));
+  const match = { id: 'test', mode: 'team', players, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), battle, events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: 'test', action: { type: 'slide', x: 0, y: 9, targetX: 2, dragId: 1, seq: 1 } });
+  games.sendState(match);
+  assert.ok(sent.every(messages => messages[0] === sent[0][0]));
+  const state = JSON.parse(sent[0][0]);
+  assert.deepEqual(state.sides[0].input, { ack: 1, drag: { id: 1, x: 2, y: 9, stopped: false } });
+  assert.equal(state.sides[0].board.grid[board.idx(2, 9)].e, 'fuego');
+  assert.equal('rng' in state.sides[0].board, false);
+  assert.equal('lastIn' in state.sides[0].board, false);
+  games.action(players[0], { id: 'test', action: { type: 'slide', x: 0, y: 9, targetX: 3, dragId: 1, seq: 1 } });
+  assert.equal(board.at(2, 9).e, 'fuego');
+  assert.match(JSON.parse(sent[0].at(-1)).message, /Secuencia/);
+});
 
 async function setup(options = {}) {
   const db = new Database(':memory:');
@@ -65,6 +375,69 @@ async function setup(options = {}) {
     }
   };
 }
+
+test('Combate empareja por WebSocket y deja inscrito al tercero', async () => {
+  const app = await setup({ combatDrawMs: 200, countdownMs: 20 });
+  try {
+    const clients = [];
+    for (const username of ['SorteoA', 'SorteoB', 'SorteoC']) {
+      const account = (await app.request('/name-login', { username })).body;
+      clients.push(await app.connect(account.token));
+    }
+    const events = [];
+    let done;
+    const finished = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('El sorteo no produjo una pareja y un inscrito restante')), 3000);
+      done = () => { clearTimeout(timer); resolve(); };
+    });
+    clients.forEach((client, index) => client.socket.on('message', raw => {
+      const message = JSON.parse(raw.toString());
+      if (message.type === 'battle.created' || (message.type === 'combat.queue' && message.count === 1)) {
+        events.push({ index, message });
+        if (events.filter(event => event.message.type === 'battle.created').length === 2 &&
+            events.some(event => event.message.type === 'combat.queue' && event.message.count === 1 &&
+              events.some(other => other.message.type === 'battle.created'))) done();
+      }
+    }));
+    clients.forEach(client => client.send({ type: 'combat.join', heroes: team, field: 0 }));
+    await finished;
+    const created = events.filter(event => event.message.type === 'battle.created');
+    assert.equal(created[0].message.id, created[1].message.id);
+    assert.ok(created.every(event => event.message.mode === 'ranked'));
+    const remaining = [0, 1, 2].find(i => !created.some(event => event.index === i));
+    clients[remaining].send({ type: 'combat.leave' });
+    await clients[remaining].wait('combat.left');
+  } finally { await app.close(); }
+});
+
+test('una revancha en línea inicia otra partida solo tras la aceptación', async () => {
+  const app = await setup({ countdownMs: 20 });
+  try {
+    const a = (await app.request('/name-login', { username: 'RevanchaA' })).body;
+    const b = (await app.request('/name-login', { username: 'RevanchaB' })).body;
+    const first = await app.connect(a.token);
+    const second = await app.connect(b.token);
+    first.send({ type: 'challenge.send', username: 'RevanchaB', team, field: 0 });
+    const invite = await second.wait('challenge.received');
+    second.send({ type: 'challenge.accept', id: invite.id, team });
+    const created = await first.wait('battle.created');
+    await second.wait('battle.created');
+    await first.wait('battle.state', state => state.id === created.id && state.phase === 'play');
+    first.send({ type: 'battle.action', id: created.id, action: { type: 'forfeit' } });
+    await first.wait('battle.finished', message => message.id === created.id);
+    await second.wait('battle.finished', message => message.id === created.id);
+    first.send({ type: 'rematch.send', id: created.id });
+    const outgoing = await first.wait('rematch.request');
+    const incoming = await second.wait('rematch.request');
+    assert.equal(outgoing.id, incoming.id);
+    assert.equal(incoming.incoming, true);
+    second.send({ type: 'rematch.accept', id: incoming.id });
+    const next = await first.wait('battle.created', message => message.id !== created.id);
+    assert.equal((await second.wait('battle.created', message => message.id === next.id)).id, next.id);
+    const state = await first.wait('battle.state', message => message.id === next.id);
+    assert.deepEqual(state.sides.map(side => side.username), ['RevanchaA', 'RevanchaB']);
+  } finally { await app.close(); }
+});
 
 test('health responde a GET y HEAD para monitores de disponibilidad', async () => {
   const app = await setup();
@@ -171,9 +544,15 @@ test('reto real, cuenta de diez segundos, reconexión y resultado persistido', {
     await resumedBob.wait('battle.state', m => m.paused === false);
     await alice.wait('battle.state', m => m.phase === 'play');
     assert.ok(Date.now() - start >= 9900, 'el duelo no debe empezar antes de diez segundos');
-    alice.send({ type: 'battle.action', id: created.id, action: { type: 'swap', x: 0, y: 9, dx: 1, dy: 0 } });
+    alice.send({ type: 'battle.action', id: created.id, action: { type: 'message', icon: 4 } });
+    const messageFromAlice = m => m.events.some(e => e.t === 'message' && e.side === 0 && e.icon === 4);
+    await Promise.all([alice.wait('battle.state', messageFromAlice), resumedBob.wait('battle.state', messageFromAlice)]);
+    alice.send({ type: 'battle.action', id: created.id, action: { type: 'message', icon: 5 } });
+    await alice.wait('error', m => m.message === 'Acción inválida');
+    alice.send({ type: 'battle.action', id: created.id, action: { type: 'swap', x: 0, y: 9, dx: 1, dy: 0, seq: 1 } });
     const swapped = await alice.wait('battle.state', m => m.events.some(e => e.t === 'swap' && e.side === 0));
     assert.equal(swapped.sides[0].board.swapCount, 1);
+    assert.equal(swapped.sides[0].input.ack, 1);
     alice.send({ type: 'battle.action', id: created.id, action: { type: 'swap', x: -1, y: 0, dx: 1, dy: 0 } });
     await alice.wait('error', m => m.message === 'Acción inválida');
     alice.send({ type: 'battle.action', id: created.id, action: { type: 'forfeit' } });
@@ -291,5 +670,106 @@ test('si ambos jugadores se desconectan se registra empate al vencer el plazo', 
     } while (stats.draws === 0 && Date.now() < deadline);
     assert.equal(stats.draws, 1);
     assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.draws, 1);
+  } finally { await app.close(); }
+});
+
+test('dos equipos se forman, se retan y recuperan el resultado de una desconexión', { timeout: 15000 }, async () => {
+  const app = await setup({ countdownMs: 20, graceMs: 800 });
+  try {
+    const accounts = [];
+    for (const username of ['EquipoA1', 'EquipoA2', 'EquipoB1', 'EquipoB2']) {
+      accounts.push((await app.request('/name-login', { username })).body);
+    }
+    const clients = [];
+    for (const account of accounts) clients.push(await app.connect(account.token));
+    for (const client of clients) client.send({ type: 'team.lobby.enter', heroes: team, field: 0 });
+    await clients[0].wait('team.lobby.state', m => m.players.length === 3);
+    clients[0].send({ type: 'team.invite.send', username: 'EquipoA2' });
+    const first = await clients[1].wait('team.invite.received');
+    await clients[0].wait('team.invite.sent');
+    clients[1].send({ type: 'team.invite.accept', id: first.id });
+    const teamA = await clients[0].wait('team.formed');
+    await clients[1].wait('team.formed');
+    clients[2].send({ type: 'team.invite.send', username: 'EquipoB2' });
+    const second = await clients[3].wait('team.invite.received');
+    await clients[2].wait('team.invite.sent');
+    clients[3].send({ type: 'team.invite.accept', id: second.id });
+    const teamB = await clients[2].wait('team.formed');
+    await clients[3].wait('team.formed');
+    const list = await clients[0].wait('team.lobby.state', m => m.team?.id === teamA.id && m.teams.some(t => t.id === teamB.id));
+    assert.equal(list.teams.find(t => t.id === teamB.id).name, 'EquipoB1 + EquipoB2');
+    clients[1].send({ type: 'team.challenge.send', teamId: teamB.id });
+    await clients[1].wait('error', m => m.message.includes('disponible'));
+    clients[0].send({ type: 'team.challenge.send', teamId: teamB.id });
+    const incoming = await clients[2].wait('team.challenge.received');
+    clients[3].send({ type: 'team.challenge.accept', id: incoming.id });
+    await clients[3].wait('error', m => m.message.includes('disponible'));
+    clients[2].send({ type: 'team.challenge.accept', id: incoming.id });
+    const created = await Promise.all(clients.map(client => client.wait('battle.created')));
+    assert.deepEqual([...created.map(m => m.side)].sort(), [0, 1, 2, 3]);
+    assert.ok(created.every(m => m.id === created[0].id && m.mode === 'team'));
+    const snapshot = await clients[0].wait('battle.state', m => m.sides.length === 4 && m.phase === 'play');
+    assert.ok(snapshot.sides[0].username.startsWith('EquipoA'));
+    assert.ok(snapshot.sides[1].username.startsWith('EquipoB'));
+    assert.ok(snapshot.sides[2].username.startsWith('EquipoA'));
+    assert.ok(snapshot.sides[3].username.startsWith('EquipoB'));
+    assert.ok(snapshot.sides.every(side => JSON.stringify(side.staff) === JSON.stringify([[1, 2, 3], [1, 2, 3]])));
+    for (let i = 0; i < clients.length; i++) {
+      clients[i].send({ type: 'battle.action', id: created[0].id, action: { type: 'message', icon: i } });
+      await Promise.all(clients.map(client => client.wait('battle.state', state =>
+        state.events.some(event => event.t === 'message' && event.side === created[i].side && event.icon === i))));
+    }
+    for (const client of clients) {
+      client.send({ type: 'battle.action', id: created[0].id, action: { type: 'targetGreen' } });
+      client.send({ type: 'battle.action', id: created[0].id, action: { type: 'assistAlly' } });
+    }
+    const controlled = await clients[0].wait('battle.state', m =>
+      m.sides.every(side => side.teamControl?.alternate && side.teamControl.assistCooldownUntil > 0 &&
+        side.board.pending.some(incoming => incoming.spec.row?.length === 6)));
+    assert.equal(controlled.sides.length, 4);
+    clients[0].send({ type: 'battle.action', id: created[0].id, action: { type: 'assistAlly' } });
+    await clients[0].wait('error', m => m.message.includes('recarga'));
+    clients[0].socket.terminate();
+    await clients[2].wait('player.disconnected');
+    const reconnected = await app.connect(accounts[0].token);
+    const resumed = await reconnected.wait('battle.created');
+    assert.equal(resumed.side, created[0].side);
+    await clients[2].wait('player.connected', m => m.username === 'EquipoA1');
+    await clients[2].wait('battle.state', m => m.sides.length === 4 && !m.paused &&
+      m.sides.every(side => side.teamControl.alternate && side.teamControl.assistCooldownUntil > 0));
+    reconnected.socket.terminate();
+    await clients[2].wait('player.disconnected', m => m.username === 'EquipoA1');
+    const finished = await clients[2].wait('battle.finished', m => m.id === created[0].id);
+    assert.equal(finished.result, 'lose');
+    assert.equal(finished.reason, 'disconnect');
+    const result = await app.request('/matches/' + created[0].id, null, accounts[1].token, 'GET');
+    assert.equal(result.body.match.result, 'lose');
+    assert.equal(result.body.match.side, 0);
+    assert.equal((await app.request('/me', null, accounts[1].token, 'GET')).body.user.losses, 1);
+    assert.equal((await app.request('/me', null, accounts[2].token, 'GET')).body.user.wins, 1);
+  } finally { await app.close(); }
+});
+
+test('rechazar una invitación y desconectarse antes del duelo libera y avisa al compañero', async () => {
+  const app = await setup();
+  try {
+    const a = (await app.request('/name-login', { username: 'Invitador' })).body;
+    const b = (await app.request('/name-login', { username: 'Companero' })).body;
+    const first = await app.connect(a.token);
+    const second = await app.connect(b.token);
+    first.send({ type: 'team.lobby.enter', heroes: team, field: 0 });
+    second.send({ type: 'team.lobby.enter', heroes: team, field: 0 });
+    await first.wait('team.lobby.state', m => m.players.some(p => p.username === 'Companero'));
+    first.send({ type: 'team.invite.send', username: 'Companero' });
+    const rejected = await second.wait('team.invite.received');
+    second.send({ type: 'team.invite.decline', id: rejected.id });
+    await first.wait('team.invite.closed', m => m.reason === 'Invitación rechazada');
+    first.send({ type: 'team.invite.send', username: 'Companero' });
+    const accepted = await second.wait('team.invite.received', m => m.id !== rejected.id);
+    second.send({ type: 'team.invite.accept', id: accepted.id });
+    await first.wait('team.formed');
+    second.socket.terminate();
+    await first.wait('team.disbanded', m => m.reason.includes('desconectó'));
+    await first.wait('team.lobby.state', m => m.team === null);
   } finally { await app.close(); }
 });

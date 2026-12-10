@@ -147,7 +147,7 @@ export const HEROES: HeroDef[] = [
     skills: [
       S('Golpe corto', 'Lanza 1 bloque.', blk(1)),
       S('Ataque y defensa', 'Destruye un bloque tuyo y lanza uno al rival.', { o: 'unl', n: 1, full: true }, blk(1)),
-      S('Defensa perfecta', 'Destruye una barra tuya y lanza una barra al rival.', { o: 'unl', n: 1, full: true }, blk(1, { w: 3 })),
+      S('Defensa perfecta', 'Destruye una barra tuya y lanza una barra al rival.', { o: 'unl', n: 1, full: true, minWidth: 2 }, blk(1, { w: 3 })),
     ] },
   { id: 'arothir', name: 'Rey Arothir', race: 'elfoBlanco', king: true, role: 'ataque', weapon: 'Espada', cost: 0, field: 0, kingLevel: 25,
     bio: 'Rey de los elfos blancos, devoto de los dioses.',
@@ -168,7 +168,7 @@ export const HEROES: HeroDef[] = [
     bio: 'Mercenaria de 300 años. Su arpa despierta espectros.',
     skills: [
       S('Espectro', 'Petrifica el tablero rival con 1 cuadro de oscuridad.', blk(1, { lvl: 2, cover: 'oscuridad' })),
-      S('Melodía siniestra', 'Devuelve 2 cuadros de bloque al rival.', blk(2, { spread: true })),
+      S('Melodía siniestra', 'Devuelve hasta 2 bloques de tu tablero al rival.', { o: 'returnBlocks', n: 2 }),
       S('Réquiem', 'Durante 6 s tus combos resucitan como bloques en el tablero enemigo.', { o: 'echo', t: 6 }),
     ] },
   { id: 'mahina', name: 'Mahina', race: 'elfoOscuro', role: 'ataque', weapon: 'Báculo', cost: 1100, field: 2,

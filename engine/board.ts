@@ -6,15 +6,17 @@ import { Rng, clamp } from './util.js';
 
 export const W = 6;
 export const H = 10;
+export const DANGER_LIMIT = 8;
 
 export interface Gem { kind: 'g'; e: Elem; frozen: number; pop: number; ay: number; ax: number; seed?: boolean }
 export interface Block {
   kind: 'b'; id: number; x: number; y: number; w: number; lvl: number;
-  cover?: Elem; only?: Elem; immune?: Elem; ay: number; flash: number;
+  cover?: Elem; element?: Elem; only?: Elem; immune?: Elem; ay: number; flash: number;
 }
 export type Cell = Gem | Block | null;
-export interface BlockSpec { w: number; lvl?: number; cover?: Elem; only?: Elem; immune?: Elem; x?: number }
-export interface Pending { at: number; spec: BlockSpec }
+export interface BlockSpec { w: number; lvl?: number; cover?: Elem; element?: Elem; only?: Elem; immune?: Elem; x?: number; row?: Cell[] }
+export interface PowerSource { heroId: string; idx: number }
+export interface Pending { at: number; spec: BlockSpec; power?: PowerSource }
 
 const STEP = 0.055;      // segundos por paso de gravedad
 const POP_TIME = 0.24;   // duración de la animación de eliminación
@@ -120,6 +122,28 @@ export class Board {
     return true;
   }
 
+  slide(x: number, y: number, targetX: number): number {
+    if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(targetX) ||
+        x < 0 || x >= W || y < 0 || y >= H || targetX < 0 || targetX >= W) return x;
+    const gem = this.at(x, y);
+    if (!gem || gem.kind !== 'g' || !this.supported(x, y)) return x;
+    const start = x, dir = Math.sign(targetX - x);
+    while (x !== targetX) {
+      const next = x + dir;
+      if (this.at(next, y) || !this.canSwap(x, y, dir, 0)) break;
+      this.grid[this.idx(x, y)] = null;
+      this.grid[this.idx(next, y)] = gem;
+      gem.ax = 0;
+      x = next;
+      if (!this.supported(x, y)) break;
+    }
+    if (x !== start) {
+      this.swapCount++;
+      this.onEvent('swap');
+    }
+    return x;
+  }
+
   // ---------- coincidencias ----------
   findMatches(): Set<number> {
     const out = new Set<number>();
@@ -161,6 +185,24 @@ export class Board {
 
   /** Coloca un bloque de ataque en la fila superior si hay sitio. */
   spawn(spec: BlockSpec): boolean {
+    if (spec.row) {
+      if (spec.row.some((cell, x) => cell && this.grid[this.idx(x, 0)])) return false;
+      const blocks = new Map<number, Block>();
+      spec.row.forEach((cell, x) => {
+        if (!cell) return;
+        if (cell.kind === 'g') this.grid[this.idx(x, 0)] = { ...cell, ay: -1, ax: 0 };
+        else {
+          let block = blocks.get(cell.id);
+          if (!block) {
+            block = { ...cell, id: blockSeq++, y: 0, ay: -1 };
+            blocks.set(cell.id, block);
+          }
+          this.grid[this.idx(x, 0)] = block;
+        }
+      });
+      this.onEvent('blockIn');
+      return true;
+    }
     const w = clamp(spec.w, 1, W);
     let lvl = spec.lvl ?? 1;
     if (this.autoUnlT > 0) { lvl -= 1; if (lvl <= 0) { this.onEvent('neutralized'); return true; } }
@@ -172,7 +214,7 @@ export class Board {
       if (!options.length) return false;
       x = this.rng.pick(options);
     }
-    const b: Block = { kind: 'b', id: blockSeq++, x, y: 0, w, lvl, cover: spec.cover, only: spec.only, immune: spec.immune, ay: -1, flash: 0.3 };
+    const b: Block = { kind: 'b', id: blockSeq++, x, y: 0, w, lvl, cover: spec.cover, element: spec.element, only: spec.only, immune: spec.immune, ay: -1, flash: 0.3 };
     for (let k = 0; k < w; k++) this.grid[this.idx(x + k, 0)] = b;
     this.onEvent('blockIn', b);
     return true;
@@ -215,6 +257,7 @@ export class Board {
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (this.grid[y * W + x]) return H - y;
     return 0;
   }
+  isInDanger(): boolean { return this.noRiseT <= 0 && this.rowOccupied(0, true); }
   shuffleGems(): void {
     const gs = this.gems().filter(o => o.g.frozen <= 0);
     const els = this.rng.shuffle(gs.map(o => o.g.e));
@@ -271,9 +314,9 @@ export class Board {
       if (this.rowOccupied(0)) this.rise = 0.999; else this.pushRow();
     }
     // peligro / derrota
-    const danger = this.rowOccupied(0, true) && this.noRiseT <= 0;
+    const danger = this.isInDanger();
     this.dangerT = danger ? this.dangerT + dt : Math.max(0, this.dangerT - dt * 2);
-    if (this.dangerT >= 2.2) { this.lost = true; this.onLose(); }
+    if (this.dangerT + 1e-9 >= DANGER_LIMIT) { this.lost = true; this.onLose(); }
   }
 
   private decay(v: number, d: number): number { return v > 0 ? Math.max(0, v - d) : Math.min(0, v + d); }

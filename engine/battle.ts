@@ -1,24 +1,39 @@
 // Combate 1 contra 1: dos tableros, héroes, maná, poderes almacenados (staf), IA.
-import { Board, BlockSpec, Block, W, H } from './board.js';
+import { Board, BlockSpec, Block, PowerSource, W, H } from './board.js';
 import { Elem, ELEMS, BEATS, FIELDS, HeroDef, HERO_BY_ID, heroElem, RACES, Fx } from './data.js';
 import { Rng, clamp } from './util.js';
 
 export const BATTLE_TIME = 300;       // 5 minutos
+export const TEAM_BATTLE_TIME = 480;  // 8 minutos
 export const MANA_MAX = 10;
-export const MANA_COST = [0, 3, 5, 7]; // por tipo de poder (1-3)
+export const MANA_COST = [0, 1, 3, 5]; // por tipo de poder (1-3)
+export const POWER_COOLDOWN = [0, 2, 5, 10];
 export const STAFF_MAX = 3;
+const ATTACK_DELAY = 1.1;
+const ALTERNATE_CHAIN = 1;
+const TEAM_COOLDOWN = 10;
+const HOSTILE_EFFECTS = new Set(['frz', 'frzG', 'frzCols', 'blind', 'shuf', 'cvB', 'cvE', 'silence', 'drain']);
 
 export interface HeroState { def: HeroDef; lvl: number; sk: number[] }
 export interface SideCfg { name: string; level: number; clan: string; heroes: [HeroState, HeroState]; ai?: number; medal?: string }
 export interface LastPower { heroId: string; idx: number; at: number }
+export interface PowerWarning { at: number; power: PowerSource }
+interface PendingPower extends PowerWarning { from: number; fx: Fx; multiplier: number }
 
 export class Side {
   board: Board;
   active = 0;
-  staff: number[][] = [[], []];     // por héroe: tipos (1-3) almacenados
+  staff: number[][] = [[1, 2, 3], [1, 2, 3]];
+  cooldowns: number[][] = [[0, 0, 0], [0, 0, 0]]; // instante de disponibilidad por héroe y poder
   lastPowers: LastPower[] = [];
+  pendingPowers: PendingPower[] = [];
+  echoPower?: PowerSource;
   aiTimer = 0;
-  constructor(public cfg: SideCfg, rng: Rng, public id: 0 | 1) { this.board = new Board(rng); }
+  alternate = false;
+  alternateLastAttack: number | null = null;
+  alternateCooldownUntil = 0;
+  assistCooldownUntil = 0;
+  constructor(public cfg: SideCfg, rng: Rng, public id: number) { this.board = new Board(rng); }
   get heroes(): [HeroState, HeroState] { return this.cfg.heroes; }
   get hero(): HeroState { return this.cfg.heroes[this.active]; }
 }
@@ -34,7 +49,7 @@ export type BattleEvent =
   | { t: 'danger'; side: number };
 
 export class Battle {
-  sides: [Side, Side];
+  sides: [Side, Side, ...Side[]];
   rng: Rng;
   time = 0;                   // segundos transcurridos de partida
   countdown = 3.2;
@@ -43,16 +58,17 @@ export class Battle {
   events: BattleEvent[] = [];
   paused = false;
 
-  constructor(a: SideCfg, b: SideCfg, public fieldIdx: number, seed?: number) {
+  constructor(a: SideCfg, b: SideCfg, public fieldIdx: number, seed?: number, extra?: [SideCfg, SideCfg]) {
     this.rng = new Rng(seed);
     this.sides = [new Side(a, this.rng, 0), new Side(b, this.rng, 1)];
+    if (extra) this.sides.push(new Side(extra[0], this.rng, 2), new Side(extra[1], this.rng, 3));
     for (const s of this.sides) {
-      const o = this.sides[1 - s.id];
+      const o = this.target(s);
       const sid = s.id;
       s.board.onCombo = (size, chain, top) => this.onCombo(s, o, size, chain, top);
-      s.board.onClear = (n, e) => this.gainMana(s, n * 0.12 * (1 + 0.15 * Math.max(0, s.board.chain - 1)), e);
-      s.board.onLose = () => this.finish(sid === 0 ? 'lose' : 'win');
-      s.board.onEchoCombo = () => this.send(s, [{ w: 1 }]);
+      s.board.onClear = (n, e) => this.gainMana(s, n * 0.24 * (1 + 0.15 * Math.max(0, s.board.chain - 1)), e);
+      s.board.onLose = () => this.finish(sid % 2 === 0 ? 'lose' : 'win');
+      s.board.onEchoCombo = () => this.send(s, [{ w: 1 }], ATTACK_DELAY, s.echoPower);
       s.board.onEvent = (type, d) => {
         if (type === 'swap') this.events.push({ t: 'swap', side: sid });
         else if (type === 'blockIn') this.events.push({ t: 'blockIn', side: sid });
@@ -61,6 +77,46 @@ export class Battle {
         else if (type === 'row') this.events.push({ t: 'row', side: sid });
       };
     }
+  }
+
+  private expireAlternate(s: Side): void {
+    if (s.alternate && s.alternateLastAttack !== null && this.time >= s.alternateLastAttack + ALTERNATE_CHAIN) {
+      s.alternate = false;
+      s.alternateCooldownUntil = s.alternateLastAttack + ALTERNATE_CHAIN + TEAM_COOLDOWN;
+      s.alternateLastAttack = null;
+    }
+  }
+
+  private target(s: Side): Side {
+    this.expireAlternate(s);
+    return this.sides[(s.id + (s.alternate && this.sides.length === 4 ? 3 : 1)) % this.sides.length];
+  }
+
+  private recordAttack(s: Side): void {
+    if (s.alternate) s.alternateLastAttack = this.time;
+  }
+
+  selectAlternate(s: Side): boolean {
+    this.expireAlternate(s);
+    if (this.sides.length !== 4 || this.state !== 'play' || this.paused ||
+        s.alternate || this.time < s.alternateCooldownUntil) return false;
+    s.alternate = true;
+    s.alternateLastAttack = null;
+    return true;
+  }
+
+  helpAlly(s: Side): boolean {
+    if (this.sides.length !== 4 || this.state !== 'play' || this.paused || this.time < s.assistCooldownUntil) return false;
+    s.assistCooldownUntil = this.time + TEAM_COOLDOWN;
+    const ally = this.sides[(s.id + 2) % 4].board;
+    const height = ally.topRow();
+    if (!height) return true;
+    const y = H - height;
+    const row = ally.grid.slice(y * W, (y + 1) * W).map(cell =>
+      cell?.kind === 'g' ? { ...cell, pop: 0 } : cell ? { ...cell } : null);
+    for (let x = 0; x < W; x++) ally.grid[ally.idx(x, y)] = null;
+    this.queue(s, [{ w: W, row }], ATTACK_DELAY);
+    return true;
   }
 
   // ---------- reglas de poder ----------
@@ -75,7 +131,7 @@ export class Battle {
   }
 
   gainMana(s: Side, amount: number, e?: Elem): void {
-    const o = this.sides[1 - s.id];
+    const o = this.target(s);
     let mul = 1;
     const f = FIELDS[this.fieldIdx];
     const he = heroElem(s.hero.def);
@@ -95,27 +151,22 @@ export class Battle {
     if (tier === 0) return;
     // bloque de ataque: combos 4-9 = barra de 3, 10+ = fila completa
     this.send(s, [{ w: tier === 3 ? W : 3, lvl: 1 }]);
-    // el poder especial se almacena en el staf del héroe activo
-    const st = s.staff[s.active];
-    if (st.length >= STAFF_MAX) {
-      const i = st.findIndex(t => t !== 3);
-      if (i >= 0) st.splice(i, 1); else return; // todos tipo 3: el nuevo se descarta
-    }
-    st.push(tier);
-    this.events.push({ t: 'staff', side: s.id, tier });
   }
 
   /** Envía bloques al rival (con aviso en la barra del presagio). */
-  send(from: Side, specs: BlockSpec[], delay = 1.1): void {
-    const to = this.sides[1 - from.id];
+  send(from: Side, specs: BlockSpec[], delay = ATTACK_DELAY, power?: PowerSource): void {
+    const to = this.target(from);
+    this.recordAttack(from);
+    const source = power ? HERO_BY_ID[power.heroId] : from.hero.def;
+    const colored = specs.map(spec => ({ ...spec, element: spec.element ?? spec.cover ?? heroElem(source) }));
     if (to.board.shieldT > 0) { this.events.push({ t: 'denied', side: to.id, why: 'shield' }); return; }
-    if (to.board.reflectT > 0) { to.board.reflectT = Math.max(0, to.board.reflectT - 1); this.queue(from, specs, delay); this.events.push({ t: 'denied', side: to.id, why: 'reflect' }); return; }
-    this.queue(to, specs, delay);
-    to.board.lastIn = specs.map(s => ({ ...s })); to.board.lastInAt = this.time;
+    if (to.board.reflectT > 0) { this.queue(from, colored, delay, power); this.events.push({ t: 'denied', side: to.id, why: 'reflect' }); return; }
+    this.queue(to, colored, delay, power);
+    to.board.lastIn = colored.map(s => ({ ...s })); to.board.lastInAt = this.time;
     this.events.push({ t: 'attack', side: from.id, n: specs.length });
   }
-  private queue(to: Side, specs: BlockSpec[], delay: number): void {
-    specs.forEach((sp, k) => to.board.pending.push({ at: to.board.time + delay + k * 0.14, spec: sp }));
+  private queue(to: Side, specs: BlockSpec[], delay: number, power?: PowerSource): void {
+    specs.forEach((sp, k) => to.board.pending.push({ at: to.board.time + delay + k * 0.14, spec: sp, ...(power ? { power } : {}) }));
   }
 
   // ---------- control del jugador ----------
@@ -124,6 +175,7 @@ export class Battle {
   canCast(s: Side, slot: number): string | null {
     const tier = s.staff[s.active][slot];
     if (tier === undefined) return 'vacío';
+    if (s.cooldowns[s.active][tier - 1] > this.time + 1e-6) return 'recarga';
     if (s.board.silenceT > 0) return 'silencio';
     if (s.board.mana < MANA_COST[tier] - 1e-6) return 'maná';
     return null;
@@ -133,19 +185,27 @@ export class Battle {
     const why = this.canCast(s, slot);
     if (why) { this.events.push({ t: 'denied', side: s.id, why }); return false; }
     const tier = s.staff[s.active][slot];
-    s.staff[s.active].splice(slot, 1);
+    s.cooldowns[s.active][tier - 1] = this.time + POWER_COOLDOWN[tier];
     s.board.mana -= MANA_COST[tier];
     const h = s.hero, sk = h.def.skills[tier - 1];
+    const power = { heroId: h.def.id, idx: tier - 1 };
+    const multiplier = this.powerMul(s, h, tier - 1);
     const times = s.board.dbl ? 2 : 1; s.board.dbl = false;
-    for (let k = 0; k < times; k++) for (const fx of sk.fx) this.applyFx(s, fx, this.powerMul(s, h, tier - 1));
+    for (let k = 0; k < times; k++) for (const fx of sk.fx) {
+      if (HOSTILE_EFFECTS.has(fx.o)) {
+        this.target(s).pendingPowers.push({ at: this.time + ATTACK_DELAY, from: s.id, fx, multiplier, power });
+        this.recordAttack(s);
+      }
+      else this.applyFx(s, fx, multiplier, power);
+    }
     s.lastPowers.unshift({ heroId: h.def.id, idx: tier - 1, at: this.time });
     s.lastPowers.length = Math.min(s.lastPowers.length, 2);
     this.events.push({ t: 'cast', side: s.id, hero: h.def.id, idx: tier - 1, name: sk.name });
     return true;
   }
 
-  private applyFx(s: Side, fx: Fx, m: number): void {
-    const me = s.board, o = this.sides[1 - s.id], ob = o.board, rng = this.rng;
+  private applyFx(s: Side, fx: Fx, m: number, power: PowerSource, target?: Side): void {
+    const me = s.board, o = target ?? this.target(s), ob = o.board, rng = this.rng;
     const n = Math.max(1, Math.round((fx.n ?? 1) * m));
     const t = (fx.t ?? 0) * (0.85 + 0.15 * m);
     switch (fx.o) {
@@ -159,16 +219,23 @@ export class Battle {
           const x0 = x ?? rng.pick(cols);
           for (let k = 0; k < h; k++) specs.push({ w, lvl: fx.lvl ?? 1, cover: fx.cover, only: fx.only, immune: fx.immune, x: x0 });
         }
-        this.send(s, specs);
+        this.send(s, specs, ATTACK_DELAY, power);
         break;
       }
       case 'unl': {
-        const bs = me.blocks().sort((a, b) => a.y - b.y); // los más cercanos al tope primero
+        const bs = me.blocks().filter(b => b.w >= (fx.minWidth ?? 1)).sort((a, b) => a.y - b.y); // los más cercanos al tope primero
         let c = 0;
         for (const b of bs) { if (c >= n) break; me.unlock(b, 1, undefined, !!fx.full); c++; if (fx.mana) this.gainMana(s, fx.mana * 3); }
         break;
       }
       case 'unlAll': for (const b of me.blocks()) me.unlock(b, 1, undefined, true); break;
+      case 'returnBlocks': {
+        const blocks = me.blocks().sort((a, b) => a.y - b.y).slice(0, fx.n);
+        const specs = blocks.map(b => ({ w: b.w, lvl: b.lvl, cover: b.cover, element: b.element, only: b.only, immune: b.immune, x: b.x }));
+        for (const b of blocks) me.removeBlock(b);
+        if (specs.length) this.send(s, specs, ATTACK_DELAY, power);
+        break;
+      }
       case 'col': case 'colUnl': {
         let best = 0, bx = rng.int(W);
         for (let x = 0; x < W; x++) { let c = 0; for (let y = 0; y < H; y++) { const cell = me.grid[me.idx(x, y)]; if (cell && cell.kind === 'b') c += 2; else if (cell) c += 1; } if (c > best) { best = c; bx = x; } }
@@ -200,12 +267,12 @@ export class Battle {
       case 'shield': me.shieldT = t; break;
       case 'reflect': me.reflectT = t; break;
       case 'cpy': {
-        if (me.lastIn.length && this.time - me.lastInAt < 30) {
-          const copy = me.lastIn.map(sp => ({ ...sp, cover: sp.cover ?? (fx.mul ? undefined : 'agua' as Elem) }));
+        if (me.lastIn.length) {
+          const copy = me.lastIn.map(sp => ({ ...sp }));
           const rep = fx.mul ?? 1;
           const specs: BlockSpec[] = []; for (let i = 0; i < rep; i++) specs.push(...copy.map(c => ({ ...c })));
-          this.send(s, specs);
-        } else this.send(s, [{ w: 1 }]);
+          this.send(s, specs, ATTACK_DELAY, power);
+        }
         break;
       }
       case 'norise': me.noRiseT = t; break;
@@ -215,7 +282,7 @@ export class Battle {
         for (const { g } of rng.shuffle(ob.gems())) {
           if (c >= n) break;
           if (fx.e && g.e !== fx.e) continue;
-          g.frozen = t + 1; c++;
+          g.frozen = t; c++;
         }
         break;
       }
@@ -228,7 +295,8 @@ export class Battle {
           if (c >= n) break;
           if (fx.from && g.e !== fx.from) continue;
           if (!ob.supported(x, y) && y < H - 1) continue;
-          const b: Block = { kind: 'b', id: 100000 + rng.int(1e6), x, y, w: 1, lvl: fx.lvl ?? 1, cover: fx.cover, ay: 0, flash: 0.4 };
+          const b: Block = { kind: 'b', id: 100000 + rng.int(1e6), x, y, w: 1, lvl: fx.lvl ?? 1,
+            cover: fx.cover, element: fx.cover ?? heroElem(HERO_BY_ID[power.heroId]), ay: 0, flash: 0.4 };
           ob.grid[ob.idx(x, y)] = b; c++;
         }
         break;
@@ -240,7 +308,7 @@ export class Battle {
       }
       case 'silence': ob.silenceT = t; break;
       case 'drain': { const d = ob.mana * fx.pct; ob.mana -= d; this.gainMana(s, d); break; }
-      case 'echo': me.echoT = t; break;
+      case 'echo': me.echoT = t; s.echoPower = power; break;
       case 'autoUnl': me.autoUnlT = t; break;
       case 'manaX': me.manaXT = t; break;
       case 'dbl': me.dbl = true; break;
@@ -256,17 +324,28 @@ export class Battle {
       if (this.countdown <= 0) this.state = 'play';
       return;
     }
+    const previousTime = this.time;
     this.time += dt;
+    const manaTicks = Math.floor((this.time + 1e-9) / 5) - Math.floor((previousTime + 1e-9) / 5);
+    if (manaTicks > 0) for (const s of this.sides) s.board.mana = clamp(s.board.mana + manaTicks, 0, MANA_MAX);
+    for (const s of this.sides) this.expireAlternate(s);
     for (const s of this.sides) {
       s.board.update(dt);
       if (this.state !== 'play') return;
+      for (let i = 0; i < s.pendingPowers.length;) {
+        const incoming = s.pendingPowers[i];
+        if (incoming.at > this.time) { i++; continue; }
+        s.pendingPowers.splice(i, 1);
+        this.applyFx(this.sides[incoming.from], incoming.fx, incoming.multiplier, incoming.power, s);
+      }
       if (s.cfg.ai) this.aiTick(s, dt);
     }
-    if (this.time >= BATTLE_TIME) this.timeUp();
+    if (this.timeLeft() === 0) this.timeUp();
   }
 
   private timeUp(): void {
-    const a = this.sides[0].board.score, b = this.sides[1].board.score;
+    const a = this.sides.reduce((sum, side) => sum + (side.id % 2 === 0 ? side.board.score : 0), 0);
+    const b = this.sides.reduce((sum, side) => sum + (side.id % 2 === 1 ? side.board.score : 0), 0);
     this.finish(a > b ? 'win' : a < b ? 'lose' : 'draw');
   }
 
@@ -283,6 +362,11 @@ export class Battle {
     if (s.aiTimer > 0) return;
     s.aiTimer = (raw < 1 ? 2.4 : [0, 1.25, 0.8, 0.45][diff]) * (0.8 + this.rng.next() * 0.4);
     const b = s.board;
+    if (this.sides.length === 4) {
+      const ally = this.sides[(s.id + 2) % 4].board;
+      if (ally.topRow() >= 7 && b.topRow() < 6 && this.rng.chance(0.35)) this.helpAlly(s);
+      if (this.rng.chance(0.08)) this.selectAlternate(s);
+    }
     // poderes
     if (this.rng.chance([0, 0.35, 0.6, 0.85][diff])) {
       for (let a = 0; a < 2; a++) {
@@ -322,7 +406,7 @@ export class Battle {
 
   /** Datos para el panel "espía" del rival. */
   stackHeight(s: Side): number { return s.board.topRow(); }
-  timeLeft(): number { return Math.max(0, BATTLE_TIME - this.time); }
+  timeLeft(): number { return Math.max(0, (this.sides.length === 4 ? TEAM_BATTLE_TIME : BATTLE_TIME) - this.time); }
 }
 
 export function makeHeroState(id: string, lvl = 1, sk?: number[]): HeroState {
