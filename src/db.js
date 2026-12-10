@@ -51,6 +51,15 @@ export class Database {
     return { id: user.id, username: user.username };
   }
 
+  async loginByName(username) {
+    const find = () => this.db.prepare(
+      'SELECT id, username FROM users WHERE username_key = ?'
+    ).get(username.toLowerCase());
+    const existing = find();
+    if (existing) return existing;
+    return await this.register(username, randomBytes(32).toString('hex')) ?? find();
+  }
+
   createSession(user) {
     const token = randomBytes(32).toString('base64url');
     const expires = new Date(Date.now() + SESSION_MS).toISOString();

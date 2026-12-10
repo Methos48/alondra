@@ -74,9 +74,17 @@ export function createServer(db, options = {}) {
       const path = new URL(req.url, 'http://localhost').pathname;
       if (req.method === 'OPTIONS') return reply(res, 204, {});
       if ((req.method === 'GET' || req.method === 'HEAD') && path === '/health') return reply(res, 200, { ok: true });
-      if (req.method === 'POST' && (path === '/register' || path === '/login')) {
+      if (req.method === 'POST' && (path === '/register' || path === '/login' || path === '/name-login')) {
         if (!rateAllowed(req)) return reply(res, 429, { error: 'Demasiados intentos; inténtalo más tarde' });
         const body = await readBody(req);
+        if (path === '/name-login') {
+          if (typeof body.username !== 'string' || !USERNAME.test(body.username)) {
+            return reply(res, 400, { error: 'Usuario: 1 a 20 letras, números o guion bajo' });
+          }
+          const user = await db.loginByName(body.username);
+          const session = await db.createSession(user);
+          return reply(res, 200, { user, ...session });
+        }
         if (!credentials(body)) return reply(res, 400, { error: 'Usuario: 1 a 20 letras, números o guion bajo; contraseña: 1 a 128 caracteres' });
         if (path === '/register') {
           const user = await db.register(body.username, body.password);

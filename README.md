@@ -1,11 +1,11 @@
 # Servidor de Alondra
 
-Servidor independiente para cuentas y duelos 1 contra 1. Esta carpeta se puede copiar a otro repositorio sin la carpeta del juego. El cliente actual **todavía no se conecta**: debe adaptarse posteriormente al protocolo de abajo.
+Servidor independiente para cuentas y duelos 1 contra 1. Esta carpeta se puede copiar a otro repositorio sin la carpeta del juego. El cliente del juego se conecta mediante la ventana **Reto**; despliega esta versión actualizada del servidor junto con el cliente actualizado.
 
 ## Funcionalidad y límites de la prueba
 
-- Registro con usuario y contraseña; el usuario es único sin distinguir mayúsculas. No se piden datos personales ni correo y no hay recuperación de contraseña.
-- Contraseñas derivadas con scrypt y sal individual; sesiones con tokens aleatorios guardados como hash y vencimiento de 30 días.
+- Acceso por nombre para desarrollo: crea la cuenta si no existe o entra en la existente, sin distinguir mayúsculas. **Cualquiera puede usar cualquier cuenta, incluso una creada antes con contraseña. No usar con cuentas reales ni datos sensibles.**
+- Los endpoints anteriores de usuario y contraseña siguen disponibles; sus contraseñas se derivan con scrypt y sal individual, pero el acceso por nombre también permite entrar en esas cuentas. Las sesiones usan tokens aleatorios guardados como hash y vencen a los 30 días.
 - Cuentas y estadísticas de victorias, derrotas y empates almacenadas en el archivo SQLite `data/alondra.sqlite`. El progreso, los héroes y la moneda siguen en el dispositivo.
 - Retar a un jugador conectado por nombre. Puede aceptar o rechazar; el reto vence en 60 segundos. Cada persona solo puede tener un reto o duelo activo.
 - El servidor ejecuta el motor del juego y valida las acciones. Tras aceptar hay 10 segundos de espera; si alguien se desconecta, la partida se pausa y tiene 30 segundos para volver. Si no vuelve, pierde. Si ambos están desconectados al vencer el plazo de alguno, se registra empate.
@@ -46,9 +46,11 @@ El servidor requiere protección y pruebas adicionales antes de un lanzamiento p
 
 ## API HTTP
 
-Todas las respuestas son JSON. Usuario: 3–20 caracteres ASCII (`A-Z`, `a-z`, `0-9`, `_`). Contraseña: 8–128 caracteres. El límite temporal de registro e inicio es de 60 intentos por dirección de conexión cada 5 minutos; detrás de un proxy puede aplicarse de forma compartida.
+Todas las respuestas son JSON. Usuario: 1–20 caracteres ASCII (`A-Z`, `a-z`, `0-9`, `_`). El límite temporal de registro e inicio es de 60 intentos por dirección de conexión cada 5 minutos; detrás de un proxy puede aplicarse de forma compartida.
 
 - `GET /health` → `{ "ok": true }`. Es una comprobación del proceso, no de la base de datos.
+- `HEAD /health` → `200` sin cuerpo, para monitores de disponibilidad como UptimeRobot.
+- `POST /name-login` con `{ "username": "Ana" }` → `200`, crea o recupera la cuenta por nombre y devuelve usuario, `token` y `expiresAt`. No autentica la identidad y solo sirve para desarrollo.
 - `POST /register` con `{ "username": "Ana", "password": "una-clave-segura" }` → `201`, usuario, `token` y `expiresAt`.
 - `POST /login` con los mismos campos → usuario, `token` y `expiresAt`.
 - `GET /me` con cabecera `Authorization: Bearer TOKEN` → usuario y estadísticas.

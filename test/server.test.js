@@ -56,7 +56,7 @@ async function setup(options = {}) {
     return { socket, wait, send: message => socket.send(JSON.stringify(message)) };
   }
   return {
-    request, connect, db,
+    request, connect, db, base,
     async close() {
       for (const ws of sockets) ws.terminate();
       server.closeAllGames();
@@ -65,6 +65,22 @@ async function setup(options = {}) {
     }
   };
 }
+
+test('health responde a GET y HEAD para monitores de disponibilidad', async () => {
+  const app = await setup();
+  try {
+    const get = await fetch(app.base + '/health');
+    assert.equal(get.status, 200);
+    assert.deepEqual(await get.json(), { ok: true });
+    const head = await fetch(app.base + '/health', { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), '');
+    assert.equal(head.headers.get('content-type'), get.headers.get('content-type'));
+    assert.ok(head.headers.get('access-control-allow-methods').split(', ').includes('HEAD'));
+    const missing = await fetch(app.base + '/missing', { method: 'HEAD' });
+    assert.equal(missing.status, 404);
+  } finally { await app.close(); }
+});
 
 test('registro, inicio de sesión, sesión revocable y usuarios únicos', async () => {
   const app = await setup();
@@ -79,6 +95,49 @@ test('registro, inicio de sesión, sesión revocable y usuarios únicos', async 
     assert.equal((await app.request('/me', null, login.body.token, 'GET')).body.user.username, 'Jugador1');
     assert.equal((await app.request('/logout', null, login.body.token)).status, 200);
     assert.equal((await app.request('/me', null, login.body.token, 'GET')).status, 401);
+  } finally { await app.close(); }
+});
+
+test('acceso por nombre crea o reutiliza la cuenta sin contraseña', async () => {
+  const app = await setup();
+  try {
+    for (const username of ['', '!', 'a'.repeat(21), 123]) {
+      assert.equal((await app.request('/name-login', { username })).status, 400);
+    }
+    const [first, concurrent] = await Promise.all([
+      app.request('/name-login', { username: 'Jugador' }),
+      app.request('/name-login', { username: 'jugador' }),
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(concurrent.status, 200);
+    assert.equal(first.body.user.id, concurrent.body.user.id);
+    assert.equal(first.body.user.username.toLowerCase(), 'jugador');
+    assert.equal((await app.request('/me', null, first.body.token, 'GET')).body.user.id, first.body.user.id);
+    const existing = await app.request('/register', { username: 'Anterior', password: 'clave-segura' });
+    const byName = await app.request('/name-login', { username: 'ANTERIOR' });
+    assert.equal(byName.body.user.id, existing.body.user.id);
+  } finally { await app.close(); }
+});
+
+test('acepta credenciales de un carácter y permite retar a esos usuarios', async () => {
+  const app = await setup();
+  try {
+    for (const body of [
+      { username: '', password: 'a' },
+      { username: 'a', password: '' },
+      { username: 'a'.repeat(21), password: 'a' },
+      { username: 'a', password: 'a'.repeat(129) },
+    ]) assert.equal((await app.request('/register', body)).status, 400);
+    const a = await app.request('/register', { username: 'a', password: '1' });
+    const b = await app.request('/register', { username: '1', password: 'a' });
+    assert.equal(a.status, 201);
+    assert.equal(b.status, 201);
+    assert.equal((await app.request('/login', { username: 'A', password: '1' })).status, 200);
+    assert.equal((await app.request('/login', { username: '1', password: 'a' })).status, 200);
+    const first = await app.connect(a.body.token);
+    const second = await app.connect(b.body.token);
+    first.send({ type: 'challenge.send', username: '1', team, field: 0 });
+    assert.equal((await second.wait('challenge.received')).username, 'a');
   } finally { await app.close(); }
 });
 
@@ -194,12 +253,14 @@ test('el archivo SQLite conserva cuentas, sesiones y resultados al volver a abri
     db.init();
     const first = await db.register('Persistente1', 'clave-segura');
     const second = await db.register('Persistente2', 'clave-segura');
+    const byName = await db.loginByName('SoloNombre');
     const session = db.createSession(first);
     db.recordMatch('duelo-persistente', [first, second], 'win', 'normal');
     db.close();
     db = new Database(file);
     db.init();
     assert.equal((await db.login('persistente1', 'clave-segura')).id, first.id);
+    assert.equal((await db.loginByName('solonombre')).id, byName.id);
     assert.equal(db.session(session.token).wins, 1);
     db.recordMatch('duelo-persistente', [first, second], 'win', 'normal');
     assert.equal(db.session(session.token).wins, 1);
