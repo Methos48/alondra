@@ -1,11 +1,11 @@
 // Tablero de un jugador. Sin DOM: se puede simular en Node.
-// Reglas (docs "Alondra" + "Pantallas"): cuadrícula 6x10, fichas de 5 elementos, intercambio ortogonal,
+// Reglas (docs "Alondra" + "Pantallas"): cuadrícula 7x12, fichas de 5 elementos, intercambio ortogonal,
 // combos de 3+, bloques de ataque (barras de 1 a 6 casillas, niveles 1-2), nuevas filas que suben desde abajo.
 import { Elem, ELEMS } from './data.js';
 import { Rng, clamp } from './util.js';
 
-export const W = 6;
-export const H = 10;
+export const W = 7;
+export const H = 12;
 export const DANGER_LIMIT = 8;
 
 export interface Gem { kind: 'g'; e: Elem; frozen: number; pop: number; ay: number; ax: number; seed?: boolean }
@@ -253,7 +253,7 @@ export class Board {
     for (const { g } of this.gems()) c[g.e]++;
     return c;
   }
-  topRow(): number { // fila más alta ocupada (0 = tope). Devuelve altura de la pila (0-10)
+  topRow(): number { // fila más alta ocupada (0 = tope). Devuelve altura de la pila (0-H)
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (this.grid[y * W + x]) return H - y;
     return 0;
   }
@@ -384,6 +384,13 @@ export class Board {
     this.comboAcc = 0; this.chain = 0; this.quiet = 0; this.comboElems = {};
     this.onCombo(size, chain, top);
     if (this.echoT > 0) this.onEchoCombo();
+  }
+
+  raiseRow(): boolean {
+    if (this.lost || this.noRiseT > 0 || this.grid.slice(0, W).some(cell => cell !== null)) return false;
+    this.rise = 1;
+    this.pushRow();
+    return true;
   }
 
   private pushRow(): void {

@@ -104,7 +104,9 @@ El servidor envía `rematch.request` a cada participante, `rematch.progress` con
 
 La cola envía `combat.queue` con `count` y `seconds` (o `null` mientras haya menos de tres inscritos). `combat.leave` confirma con `combat.left`; tras un sorteo los seleccionados reciben `battle.created` con `mode: "ranked"`. La cola también se pierde al reiniciar el servidor.
 
-Enviar `lobby.enter` para estar disponible para retos, incluyendo después de cada duelo. Un jugador conectado que no esté en la sala aparece como ocupado. El equipo debe contener dos héroes distintos existentes, nivel 1–10 y tres niveles de habilidad 0–5; `field` es el índice del campo existente. El retador también puede cancelar con `challenge.decline`.
+Enviar `lobby.enter` para estar disponible para retos, incluyendo después de cada duelo. Un jugador conectado que no esté en la sala aparece como ocupado. El equipo debe contener dos héroes distintos existentes, nivel 1–10 y tres niveles de habilidad 0–5; `field` es el índice del campo existente. El retador también puede cancelar con `challenge.decline`. `lobby.leave` sale de la sala, la cola y las invitaciones sin cerrar la conexión; durante una partida se ignora.
+
+Chat y clanes: `chat.history` con `channel` (`global` o `clan`) responde `chat.history`; `chat.send` con `channel` y `text` (1–200 caracteres, un mensaje cada 0,7 s) difunde `chat.message`. `clan.info`, `clan.list` (con `query` opcional), `clan.create` (`name` de 3–20 caracteres y `description` opcional), `clan.join` (`id`, máximo 30 miembros) y `clan.leave` responden `clan.info` o `clan.list`. Al salir el líder, el liderazgo pasa a otro miembro; un clan vacío se elimina. Los errores llegan como `social.error`.
 
 Para 2 vs 2 se utiliza `team.lobby.enter` con `heroes` y `field`; los mensajes `team.invite.send/accept/decline` y `team.challenge.send/accept/decline` gestionan las invitaciones y retos. `battle.created` incluye `mode: "team"` y un `side` entre 0 y 3; los compañeros ocupan lados de la misma paridad y los estados contienen cuatro lados. Los resultados se expresan desde el equipo de los lados pares.
 

@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { Battle, makeHeroState } from '../build/battle.js';
 import { FIELDS, HERO_BY_ID } from '../build/data.js';
 import { H, W } from '../build/board.js';
+import { Social } from './social.js';
 
 function validTeam(team) {
   return Array.isArray(team) && team.length === 2 &&
@@ -37,6 +38,7 @@ export class Games {
     this.graceMs = options.graceMs ?? 30000;
     this.challengeMs = options.challengeMs ?? 60000;
     this.lastTick = performance.now();
+    this.social = new Social(this);
     this.timer = setInterval(() => this.tick(), 50);
   }
 
@@ -53,6 +55,7 @@ export class Games {
     if (previous) previous.socket.close(4001, 'Sesión reemplazada');
     const match = this.findMatch(user.id);
     send(socket, { type: 'authenticated', user: this.publicUser(user), match: match ? match.id : null });
+    if (!previous) this.social.presence(user);
     if (match) {
       match.slides.delete(user.id);
       match.disconnected.delete(user.id);
@@ -70,6 +73,8 @@ export class Games {
   disconnect(user, socket) {
     if (this.connections.get(user.id)?.socket !== socket) return;
     this.connections.delete(user.id);
+    this.social.forget(user.id);
+    this.social.presence(user);
     this.removeCombat(user);
     const rematch = this.findRematch(user.id);
     if (rematch) this.cancelRematch(rematch, 'Un jugador se desconectó');
@@ -110,7 +115,20 @@ export class Games {
 
   handle(user, message) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) return this.error(user, 'Mensaje inválido');
+    if (typeof message.type === 'string' && this.social.handle(user, message)) return;
     switch (message.type) {
+      case 'lobby.leave': {
+        if (this.findMatch(user.id)) return;
+        this.removeCombat(user);
+        this.leaveRematch(user);
+        this.leaveTeamLobby(user, 'Un jugador salió de 2 vs 2');
+        for (const challenge of this.challenges.values()) {
+          if (challenge.players.some(p => p.id === user.id)) this.cancelChallenge(challenge, 'Reto cancelado');
+        }
+        const connection = this.connections.get(user.id);
+        connection.available = false; connection.mode = null;
+        return;
+      }
       case 'lobby.enter':
         this.removeCombat(user);
         this.leaveRematch(user);
@@ -279,13 +297,14 @@ export class Games {
     const [a, b] = challenge.teams.map(team => randomInt(2) ? [...team.members].reverse() : [...team.members]);
     const players = [a[0], b[0], a[1], b[1]];
     const config = player => ({
-      name: player.username, level: 1, clan: 'Sin clan',
+      name: player.username, level: 1, clan: this.social.clanName(player.id),
       heroes: this.connections.get(player.id).heroes.map(hero => makeHeroState(hero.id, hero.lvl, [...hero.sk]))
     });
     const field = this.connections.get(challenge.teams[0].members[0].id).field;
     const battle = new Battle(config(players[0]), config(players[1]), field, randomInt(1, 0x100000000),
       [config(players[2]), config(players[3])]);
-    const match = { id: randomUUID(), mode: 'team', players, battle, field, countdown: this.countdownMs,
+    const match = { id: randomUUID(), mode: 'team', players, battle, field,
+      teamLeaders: challenge.teams.map(team => team.members[0].id), countdown: this.countdownMs,
       disconnected: new Map(), events: [], lastSnapshot: 0, finished: false, saving: false, nextRetry: 0, reason: 'normal', slides: new Map() };
     for (const team of challenge.teams) this.teams.delete(team.id);
     this.matches.set(match.id, match);
@@ -329,7 +348,7 @@ export class Games {
     if (!validTeam(message.team)) return this.error(user, 'Equipo inválido');
     this.challenges.delete(challenge.id);
     const config = (player, team) => ({
-      name: player.username, level: 1, clan: 'Sin clan',
+      name: player.username, level: 1, clan: this.social.clanName(player.id),
       heroes: team.map(h => makeHeroState(h.id, h.lvl, [...h.sk]))
     });
     const battle = new Battle(config(challenge.players[0], challenge.team), config(user, message.team),
@@ -412,7 +431,7 @@ export class Games {
     for (let i = 0; i + 1 < entries.length; i += 2) {
       const [a, b] = [entries[i], entries[i + 1]];
       this.combatQueue.delete(a.user.id); this.combatQueue.delete(b.user.id);
-      const cfg = entry => ({ name: entry.user.username, level: 1, clan: 'Sin clan',
+      const cfg = entry => ({ name: entry.user.username, level: 1, clan: this.social.clanName(entry.user.id),
         heroes: entry.heroes.map(hero => makeHeroState(hero.id, hero.lvl, [...hero.sk])) });
       const battle = new Battle(cfg(a), cfg(b), a.field, randomInt(1, 0x100000000));
       const match = { id: randomUUID(), mode: 'ranked', players: [a.user, b.user], battle, field: a.field,
@@ -472,6 +491,7 @@ export class Games {
     const battle = new Battle(configs[0], configs[1], previous.field, randomInt(1, 0x100000000),
       configs.length === 4 ? [configs[2], configs[3]] : undefined);
     const match = { id: randomUUID(), mode: previous.mode, players: previous.players, battle, field: previous.field,
+      teamLeaders: previous.teamLeaders,
       countdown: this.countdownMs, disconnected: new Map(), events: [], lastSnapshot: 0,
       finished: false, saving: false, nextRetry: 0, reason: 'normal', slides: new Map() };
     this.recentMatches.delete(previous.id);
@@ -529,6 +549,9 @@ export class Games {
       battle.setActive(side, action.hero);
     } else if (action.type === 'cast' && Number.isInteger(action.slot) && action.slot >= 0 && action.slot < 3) {
       battle.cast(side, action.slot);
+    } else if (action.type === 'raiseRow') {
+      if (!battle.raiseRow(side)) this.error(user, 'No puedes subir: tablero al tope o subida bloqueada');
+      else match.slides.delete(user.id);
     } else if (action.type === 'targetGreen' && match.mode === 'team') {
       if (!battle.selectAlternate(side)) this.error(user, 'No puedes seleccionar ese rival ahora');
     } else if (action.type === 'assistAlly' && match.mode === 'team') {
@@ -556,7 +579,7 @@ export class Games {
           stopped: drag.stopped || side.board.at(drag.x, drag.y) !== drag.cell } : null },
         pendingPowers: side.pendingPowers.map(({ at, power }) => ({ at, power })),
         heroes: side.heroes.map(h => ({ id: h.def.id, lvl: h.lvl, sk: h.sk })), board,
-        ...(match.mode === 'team' ? { teamControl: {
+        ...(match.mode === 'team' ? { teamLeader: match.teamLeaders.includes(match.players[side.id].id), teamControl: {
           alternate: side.alternate, alternateCooldownUntil: side.alternateCooldownUntil,
           assistCooldownUntil: side.assistCooldownUntil
         } } : {})
@@ -638,7 +661,7 @@ export class Games {
         if (connection) { connection.available = false; connection.lastMatch = match.mode === 'ranked' ? null : match.id; }
       }
       if (match.mode !== 'ranked') this.recentMatches.set(match.id, {
-        id: match.id, mode: match.mode ?? 'solo', field: match.field, players: match.players,
+        id: match.id, mode: match.mode ?? 'solo', field: match.field, players: match.players, teamLeaders: match.teamLeaders,
         configs: match.battle.sides.map(side => ({
           name: side.cfg.name, level: side.cfg.level, clan: side.cfg.clan,
           heroes: side.heroes.map(hero => ({ id: hero.def.id, lvl: hero.lvl, sk: [...hero.sk] }))

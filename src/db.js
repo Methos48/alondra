@@ -33,7 +33,110 @@ export class Database {
         player_1 TEXT NOT NULL REFERENCES users(id), player_2 TEXT NOT NULL REFERENCES users(id),
         player_3 TEXT NOT NULL REFERENCES users(id), result TEXT NOT NULL,
         reason TEXT NOT NULL, finished_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );`);
+      );
+      CREATE TABLE IF NOT EXISTS clans (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT UNIQUE NOT NULL,
+        description TEXT NOT NULL DEFAULT '', leader_id TEXT NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS clan_members (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        joined_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE INDEX IF NOT EXISTS chat_messages_channel ON chat_messages(channel, id);`);
+  }
+
+  clanOf(userId) {
+    return this.db.prepare(`SELECT c.id, c.name, c.description, c.leader_id FROM clan_members m
+      JOIN clans c ON c.id = m.clan_id WHERE m.user_id = ?`).get(userId) ?? null;
+  }
+
+  clanMembers(clanId) {
+    return this.db.prepare(`SELECT u.id, u.username FROM clan_members m JOIN users u ON u.id = m.user_id
+      WHERE m.clan_id = ? ORDER BY m.joined_at, u.username_key`).all(clanId);
+  }
+
+  listClans(query = '') {
+    const pattern = `%${query.toLowerCase().replace(/[\\%_]/g, c => '\\' + c)}%`;
+    return this.db.prepare(`SELECT c.id, c.name, c.description, COUNT(m.user_id) AS members FROM clans c
+      LEFT JOIN clan_members m ON m.clan_id = c.id WHERE c.name_key LIKE ? ESCAPE '\\'
+      GROUP BY c.id ORDER BY members DESC, c.name_key LIMIT 50`).all(pattern)
+      .map(row => ({ id: row.id, name: row.name, description: row.description, members: Number(row.members) }));
+  }
+
+  transaction(fn) {
+    this.db.exec('BEGIN');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  createClan(userId, name, description) {
+    return this.transaction(() => {
+      if (this.clanOf(userId)) return { error: 'Ya perteneces a un clan' };
+      const id = randomUUID();
+      const inserted = this.db.prepare(
+        'INSERT INTO clans (id, name, name_key, description, leader_id) VALUES (?,?,?,?,?) ON CONFLICT(name_key) DO NOTHING'
+      ).run(id, name, name.toLowerCase(), description, userId);
+      if (!inserted.changes) return { error: 'Ya existe un clan con ese nombre' };
+      this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, id);
+      return { id };
+    });
+  }
+
+  joinClan(userId, clanId, maxMembers) {
+    return this.transaction(() => {
+      if (this.clanOf(userId)) return { error: 'Ya perteneces a un clan' };
+      const clan = this.db.prepare('SELECT id FROM clans WHERE id = ?').get(clanId);
+      if (!clan) return { error: 'El clan ya no existe' };
+      const { total } = this.db.prepare('SELECT COUNT(*) AS total FROM clan_members WHERE clan_id = ?').get(clanId);
+      if (Number(total) >= maxMembers) return { error: 'El clan está lleno' };
+      this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, clanId);
+      return { id: clanId };
+    });
+  }
+
+  leaveClan(userId) {
+    return this.transaction(() => {
+      const clan = this.clanOf(userId);
+      if (!clan) return null;
+      this.db.prepare('DELETE FROM clan_members WHERE user_id = ?').run(userId);
+      const next = this.clanMembers(clan.id)[0];
+      if (!next) {
+        this.db.prepare('DELETE FROM chat_messages WHERE channel = ?').run(`clan:${clan.id}`);
+        this.db.prepare('DELETE FROM clans WHERE id = ?').run(clan.id);
+        return { id: clan.id, deleted: true };
+      }
+      if (clan.leader_id === userId) this.db.prepare('UPDATE clans SET leader_id = ? WHERE id = ?').run(next.id, clan.id);
+      return { id: clan.id, deleted: false };
+    });
+  }
+
+  addChat(channel, userId, text, keep = 200) {
+    return this.transaction(() => {
+      const row = this.db.prepare(`INSERT INTO chat_messages (channel, user_id, text) VALUES (?,?,?)
+        RETURNING id, created_at`).get(channel, userId, text);
+      this.db.prepare('DELETE FROM chat_messages WHERE channel = ? AND id <= ?').run(channel, row.id - keep);
+      const user = this.db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
+      return { id: Number(row.id), username: user.username, text, at: row.created_at };
+    });
+  }
+
+  chatHistory(channel, limit = 50) {
+    return this.db.prepare(`SELECT m.id, u.username, m.text, m.created_at FROM chat_messages m
+      JOIN users u ON u.id = m.user_id WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?`).all(channel, limit)
+      .reverse().map(row => ({ id: Number(row.id), username: row.username, text: row.text, at: row.created_at }));
   }
 
   async register(username, password) {

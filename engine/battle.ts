@@ -6,7 +6,7 @@ import { Rng, clamp } from './util.js';
 export const BATTLE_TIME = 300;       // 5 minutos
 export const TEAM_BATTLE_TIME = 480;  // 8 minutos
 export const MANA_MAX = 10;
-export const MANA_COST = [0, 1, 3, 5]; // por tipo de poder (1-3)
+export const MANA_COST = [0, 3, 5, 7]; // por tipo de poder (1-3)
 export const POWER_COOLDOWN = [0, 2, 5, 10];
 export const STAFF_MAX = 3;
 const ATTACK_DELAY = 1.1;
@@ -171,6 +171,10 @@ export class Battle {
 
   // ---------- control del jugador ----------
   setActive(s: Side, i: 0 | 1): void { s.active = i; }
+
+  raiseRow(s: Side): boolean {
+    return this.state === 'play' && !this.paused && s.board.raiseRow();
+  }
 
   canCast(s: Side, slot: number): string | null {
     const tier = s.staff[s.active][slot];

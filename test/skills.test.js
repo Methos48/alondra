@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Battle, makeHeroState } from '../build/battle.js';
 import { HEROES } from '../build/data.js';
+import { H } from '../build/board.js';
 
 const EFFECTS = new Set([
   'blk', 'unl', 'unlAll', 'returnBlocks', 'col', 'colUnl', 'crater', 'conv', 'mana',
@@ -94,7 +95,7 @@ test('la congelación de fichas dura lo indicado, sin un segundo adicional', () 
   const target = battle.sides[1].board;
   target.grid.fill(null);
   const gem = target.newGem('fuego');
-  target.grid[target.idx(2, 9)] = gem;
+  target.grid[target.idx(2, H - 1)] = gem;
 
   assert.equal(battle.cast(caster, 0), true);
   const multiplier = battle.powerMul(caster, caster.hero, 1);
@@ -122,7 +123,7 @@ test('los poderes ofensivos sin bloques se anuncian antes de aplicarse y respeta
   const target = battle.sides[1];
   target.board.grid.fill(null);
   const gem = target.board.newGem('fuego');
-  target.board.grid[target.board.idx(2, 9)] = gem;
+  target.board.grid[target.board.idx(2, H - 1)] = gem;
   assert.equal(battle.cast(caster, 0), true);
   assert.deepEqual(target.pendingPowers.map(({ at, power }) => ({ at, power })), [
     { at: 1.1, power: { heroId: 'eira', idx: 1 } },
