@@ -2,6 +2,8 @@
 
 Servidor independiente para cuentas y duelos 1 contra 1 o 2 contra 2. Esta carpeta se puede copiar a otro repositorio sin la carpeta del juego. El cliente del juego se conecta mediante la ventana **Reto**; despliega esta versión actualizada del servidor junto con el cliente actualizado.
 
+> **Importante:** el servidor existe en dos carpetas que deben ser idénticas: `alondra\Server` (dentro del juego) y `serverAlondra\alondra` (la que se sube a Railway). Cualquier cambio en el servidor debe hacerse siempre en las dos carpetas (sin `node_modules`).
+
 ## Funcionalidad y límites de la prueba
 
 - Acceso por nombre para desarrollo: crea la cuenta si no existe o entra en la existente, sin distinguir mayúsculas. **Cualquiera puede usar cualquier cuenta, incluso una creada antes con contraseña. No usar con cuentas reales ni datos sensibles.**
