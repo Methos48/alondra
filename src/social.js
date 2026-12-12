@@ -3,7 +3,11 @@ const CLAN_NAME = /^[\p{L}\p{N}][\p{L}\p{N} _-]{1,18}[\p{L}\p{N}]$/u;
 const CONTROL = /[\u0000-\u001f\u007f]/g;
 export const CLAN_MAX_MEMBERS = 30;
 export const CHAT_MAX_LENGTH = 200;
+export const MAX_FRIENDS = 100;
 const CHAT_INTERVAL_MS = 700;
+const USER_ID = /^[a-f0-9-]{36}$/i;
+const USERNAME = /^[A-Za-z0-9_]{1,20}$/;
+const dmChannel = (a, b) => (a < b ? `dm:${a}:${b}` : `dm:${b}:${a}`);
 
 function cleanText(value, max) {
   if (typeof value !== 'string') return null;
@@ -26,6 +30,12 @@ export class Social {
       case 'clan.create': return this.createClan(user, message), true;
       case 'clan.join': return this.joinClan(user, message), true;
       case 'clan.leave': return this.leaveClan(user), true;
+      case 'friend.list': return this.sendFriends(user), true;
+      case 'friend.request': return this.requestFriend(user, message), true;
+      case 'friend.accept': return this.acceptFriend(user, message), true;
+      case 'friend.remove': return this.removeFriend(user, message), true;
+      case 'dm.history': return this.dmHistory(user, message), true;
+      case 'dm.send': return this.dmSend(user, message), true;
       default: return false;
     }
   }
@@ -117,12 +127,97 @@ export class Social {
     if (!result.deleted) this.refreshClan(result.id);
   }
 
-  /** Avisa a los compañeros de clan cuando alguien entra o sale del servidor. */
+  /** Avisa a los compañeros de clan y a los amigos cuando alguien entra o sale del servidor. */
   presence(user) {
     if (typeof this.db.clanOf !== 'function') return;
     try {
       const clan = this.db.clanOf(user.id);
       if (clan) this.refreshClan(clan.id);
-    } catch (error) { console.error('No se pudo actualizar el clan:', error); }
+      for (const friend of this.db.friendsOf(user.id)) {
+        if (friend.status === 'accepted' && this.games.connections.has(friend.id)) this.sendFriends(friend);
+      }
+    } catch (error) { console.error('No se pudo actualizar el clan o los amigos:', error); }
+  }
+
+  sendFriends(user) {
+    const friends = [], incoming = [], outgoing = [];
+    for (const row of this.db.friendsOf(user.id)) {
+      const entry = { id: row.id, username: row.username };
+      if (row.status === 'accepted') friends.push({ ...entry, online: this.games.connections.has(row.id) });
+      else (row.requester === user.id ? outgoing : incoming).push(entry);
+    }
+    this.games.to(user, { type: 'friend.list', friends, incoming, outgoing, max: MAX_FRIENDS });
+  }
+
+  refreshFriends(...users) {
+    for (const user of users) if (this.games.connections.has(user.id)) this.sendFriends(user);
+  }
+
+  otherUser(user, message) {
+    if (typeof message.id !== 'string' || !USER_ID.test(message.id) || message.id === user.id) {
+      this.error(user, 'Jugador inválido');
+      return null;
+    }
+    return { id: message.id };
+  }
+
+  requestFriend(user, message) {
+    if (typeof message.username !== 'string' || !USERNAME.test(message.username)) return this.error(user, 'Nombre de jugador inválido');
+    const other = this.db.userByName(message.username);
+    if (!other) return this.error(user, `No existe el jugador ${message.username}`);
+    if (other.id === user.id) return this.error(user, 'No puedes agregarte a ti mismo');
+    const result = this.db.requestFriend(user.id, other.id, MAX_FRIENDS);
+    if (result.error) return this.error(user, result.error);
+    const accepted = result.status === 'accepted';
+    this.games.to(user, { type: 'friend.notice', message: accepted
+      ? `¡Ahora eres amigo de ${other.username}!` : `Invitación de amistad enviada a ${other.username}` });
+    this.games.to(other, { type: 'friend.notice', invite: !accepted, message: accepted
+      ? `${user.username} aceptó tu invitación de amistad` : `${user.username} te invitó a ser su amigo. Revisa Chat › Privado` });
+    this.refreshFriends(user, other);
+  }
+
+  acceptFriend(user, message) {
+    const other = this.otherUser(user, message);
+    if (!other) return;
+    const current = this.db.friendship(user.id, other.id);
+    if (current?.status !== 'pending' || current.requester !== other.id) return this.error(user, 'La solicitud ya no existe');
+    const result = this.db.requestFriend(user.id, other.id, MAX_FRIENDS);
+    if (result.error) return this.error(user, result.error);
+    this.games.to(other, { type: 'friend.notice', message: `${user.username} aceptó tu invitación de amistad` });
+    this.refreshFriends(user, other);
+  }
+
+  /** Rechaza, cancela o elimina una amistad y borra la conversación privada. */
+  removeFriend(user, message) {
+    const other = this.otherUser(user, message);
+    if (!other) return;
+    if (!this.db.removeFriend(user.id, other.id)) return this.error(user, 'La amistad ya no existe');
+    this.db.deleteChannel(dmChannel(user.id, other.id));
+    this.refreshFriends(user, other);
+  }
+
+  areFriends(user, other) {
+    if (this.db.friendship(user.id, other.id)?.status === 'accepted') return true;
+    this.error(user, 'Solo puedes escribir a tus amigos');
+    return false;
+  }
+
+  dmHistory(user, message) {
+    const other = this.otherUser(user, message);
+    if (!other || !this.areFriends(user, other)) return;
+    this.games.to(user, { type: 'dm.history', id: other.id, messages: this.db.chatHistory(dmChannel(user.id, other.id)) });
+  }
+
+  dmSend(user, message) {
+    const other = this.otherUser(user, message);
+    if (!other || !this.areFriends(user, other)) return;
+    const text = cleanText(message.text, CHAT_MAX_LENGTH);
+    if (!text) return this.error(user, `Escribe un mensaje de 1 a ${CHAT_MAX_LENGTH} caracteres`);
+    const now = Date.now();
+    if (now - (this.lastChat.get(user.id) ?? 0) < CHAT_INTERVAL_MS) return this.error(user, 'Espera un momento antes de enviar otro mensaje');
+    this.lastChat.set(user.id, now);
+    const saved = this.db.addChat(dmChannel(user.id, other.id), user.id, text);
+    this.games.to(user, { type: 'dm.message', id: other.id, message: saved });
+    this.games.to(other, { type: 'dm.message', id: user.id, message: saved });
   }
 }

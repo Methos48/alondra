@@ -1,32 +1,75 @@
 import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import SQLite from 'better-sqlite3-multiple-ciphers';
 import { promisify } from 'node:util';
+import { applyAccountAction, grantCombatRewards, newAccountProfile, rollTasks } from './account-profile.js';
+import { crearEstadoComprasPrueba } from '../build/compras-prueba.js';
 
 const scrypt = promisify(scryptCallback);
 const digest = token => createHash('sha256').update(token).digest('hex');
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class Database {
-  constructor(path) {
-    this.db = new DatabaseSync(path);
+  constructor(path, key = process.env.DATABASE_KEY) {
+    if (path !== ':memory:' && (typeof key !== 'string' || !/^[a-f0-9]{64}$/i.test(key))) {
+      throw new Error('DATABASE_KEY debe contener 64 caracteres hexadecimales');
+    }
+    this.db = new SQLite(path);
+    if (path !== ':memory:') {
+      try {
+        this.db.key(Buffer.from(key, 'hex'));
+        this.db.prepare('SELECT count(*) FROM sqlite_master').get();
+      } catch (error) {
+        this.db.close();
+        throw new Error('No se pudo abrir la base cifrada; comprueba la clave y la ruta. No se modificó ninguna base anterior.', { cause: error });
+      }
+    }
   }
 
   init() {
     this.db.exec(`PRAGMA foreign_keys = ON;
+      PRAGMA temp_store = MEMORY;
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY, username TEXT NOT NULL, username_key TEXT UNIQUE NOT NULL,
         password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
         wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0,
-        draws INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        draws INTEGER NOT NULL DEFAULT 0, password_version INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        expires_at TEXT NOT NULL
+        expires_at TEXT NOT NULL, password_authenticated INTEGER NOT NULL DEFAULT 0,
+        password_version INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS account_details (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS primary_devices (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        device_hash TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS account_photos (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        photo TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS account_profiles (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        profile_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS account_profile_actions (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        action_id TEXT NOT NULL, action_json TEXT NOT NULL, result_json TEXT NOT NULL,
+        PRIMARY KEY (user_id, action_id)
       );
       CREATE TABLE IF NOT EXISTS matches (
         id TEXT PRIMARY KEY, player_a TEXT NOT NULL REFERENCES users(id),
         player_b TEXT NOT NULL REFERENCES users(id), result TEXT NOT NULL,
         reason TEXT NOT NULL, finished_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS combat_rewards (
+        match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        rewards_json TEXT NOT NULL, PRIMARY KEY (match_id, user_id)
       );
       CREATE TABLE IF NOT EXISTS team_matches (
         id TEXT PRIMARY KEY, player_0 TEXT NOT NULL REFERENCES users(id),
@@ -49,7 +92,69 @@ export class Database {
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
       );
-      CREATE INDEX IF NOT EXISTS chat_messages_channel ON chat_messages(channel, id);`);
+      CREATE INDEX IF NOT EXISTS chat_messages_channel ON chat_messages(channel, id);
+      CREATE TABLE IF NOT EXISTS friendships (
+        user_a TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_b TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        requester TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        PRIMARY KEY (user_a, user_b), CHECK (user_a < user_b)
+      );
+      CREATE INDEX IF NOT EXISTS friendships_b ON friendships(user_b);`);
+    const userColumns = new Set(this.db.prepare('PRAGMA table_info(users)').all().map(column => column.name));
+    for (const column of ['combat_wins', 'combat_losses', 'combat_draws']) {
+      if (!userColumns.has(column)) this.db.exec(`ALTER TABLE users ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!userColumns.has('password_version')) this.db.exec('ALTER TABLE users ADD COLUMN password_version INTEGER NOT NULL DEFAULT 0');
+    const matchColumns = new Set(this.db.prepare('PRAGMA table_info(matches)').all().map(column => column.name));
+    if (!matchColumns.has('mode')) this.db.exec("ALTER TABLE matches ADD COLUMN mode TEXT NOT NULL DEFAULT 'unknown'");
+    const profileColumns = new Set(this.db.prepare('PRAGMA table_info(account_profiles)').all().map(column => column.name));
+    if (!profileColumns.has('revision')) this.db.exec('ALTER TABLE account_profiles ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
+    const sessionColumns = new Set(this.db.prepare('PRAGMA table_info(sessions)').all().map(column => column.name));
+    if (!sessionColumns.has('password_authenticated')) this.db.exec('ALTER TABLE sessions ADD COLUMN password_authenticated INTEGER NOT NULL DEFAULT 0');
+    if (!sessionColumns.has('password_version')) this.db.exec('ALTER TABLE sessions ADD COLUMN password_version INTEGER NOT NULL DEFAULT 0');
+  }
+
+  userByName(username) {
+    return this.db.prepare('SELECT id, username FROM users WHERE username_key = ?').get(username.toLowerCase()) ?? null;
+  }
+
+  friendship(userId, otherId) {
+    const [a, b] = userId < otherId ? [userId, otherId] : [otherId, userId];
+    return this.db.prepare('SELECT requester, status FROM friendships WHERE user_a = ? AND user_b = ?').get(a, b) ?? null;
+  }
+
+  /** Lista de amistades y solicitudes del usuario, con el otro usuario de cada una. */
+  friendsOf(userId) {
+    return this.db.prepare(`SELECT u.id, u.username, f.requester, f.status FROM friendships f
+      JOIN users u ON u.id = CASE WHEN f.user_a = ? THEN f.user_b ELSE f.user_a END
+      WHERE f.user_a = ? OR f.user_b = ? ORDER BY u.username_key`).all(userId, userId, userId);
+  }
+
+  /** Envía una solicitud; si el otro ya la había enviado, la amistad queda aceptada. */
+  requestFriend(userId, otherId, maxFriends) {
+    return this.transaction(() => {
+      const [a, b] = userId < otherId ? [userId, otherId] : [otherId, userId];
+      const existing = this.friendship(userId, otherId);
+      if (existing?.status === 'accepted') return { error: 'Ya son amigos' };
+      if (existing?.requester === userId) return { error: 'Ya enviaste una solicitud a este jugador' };
+      const count = id => Number(this.db.prepare(`SELECT COUNT(*) AS total FROM friendships
+        WHERE (user_a = ? OR user_b = ?) AND status = 'accepted'`).get(id, id).total);
+      if (count(userId) >= maxFriends) return { error: `Puedes tener hasta ${maxFriends} amigos` };
+      if (existing) {
+        if (count(otherId) >= maxFriends) return { error: 'Ese jugador ya tiene el máximo de amigos' };
+        this.db.prepare(`UPDATE friendships SET status = 'accepted' WHERE user_a = ? AND user_b = ?`).run(a, b);
+        return { status: 'accepted' };
+      }
+      this.db.prepare(`INSERT INTO friendships (user_a, user_b, requester, status) VALUES (?,?,?, 'pending')`).run(a, b, userId);
+      return { status: 'pending' };
+    });
+  }
+
+  /** Borra una amistad o solicitud (rechazar, cancelar o eliminar amigo). */
+  removeFriend(userId, otherId) {
+    const [a, b] = userId < otherId ? [userId, otherId] : [otherId, userId];
+    return this.db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?').run(a, b).changes > 0;
   }
 
   clanOf(userId) {
@@ -133,54 +238,188 @@ export class Database {
     });
   }
 
+  deleteChannel(channel) {
+    this.db.prepare('DELETE FROM chat_messages WHERE channel = ?').run(channel);
+  }
+
   chatHistory(channel, limit = 50) {
     return this.db.prepare(`SELECT m.id, u.username, m.text, m.created_at FROM chat_messages m
       JOIN users u ON u.id = m.user_id WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?`).all(channel, limit)
       .reverse().map(row => ({ id: Number(row.id), username: row.username, text: row.text, at: row.created_at }));
   }
 
-  async register(username, password) {
+  async register(username, password, device = null) {
     const salt = randomBytes(16).toString('hex');
     const hash = (await scrypt(password, salt, 64)).toString('hex');
-    const user = { id: randomUUID(), username };
-    const inserted = this.db.prepare(
-      'INSERT INTO users (id, username, username_key, password_salt, password_hash) VALUES (?,?,?,?,?) ON CONFLICT(username_key) DO NOTHING'
-    ).run(user.id, username, username.toLowerCase(), salt, hash);
-    return inserted.changes ? user : null;
+    const user = { id: randomUUID(), username, passwordVersion: 0 };
+    return this.transaction(() => {
+      const inserted = this.db.prepare(
+        'INSERT INTO users (id, username, username_key, password_salt, password_hash) VALUES (?,?,?,?,?) ON CONFLICT(username_key) DO NOTHING'
+      ).run(user.id, username, username.toLowerCase(), salt, hash);
+      if (!inserted.changes) return null;
+      if (device !== null) this.claimPrimaryDevice(user.id, device);
+      return user;
+    });
   }
 
   async login(username, password) {
     const user = this.db.prepare(
-      'SELECT id, username, password_salt, password_hash FROM users WHERE username_key = ?'
+      'SELECT id, username, password_salt, password_hash, password_version FROM users WHERE username_key = ?'
     ).get(username.toLowerCase());
     const salt = user?.password_salt ?? '00000000000000000000000000000000';
     const expected = Buffer.from(user?.password_hash ?? '0'.repeat(128), 'hex');
     const actual = await scrypt(password, salt, 64);
     if (!user || !timingSafeEqual(expected, actual)) return null;
-    return { id: user.id, username: user.username };
+    return { id: user.id, username: user.username, passwordVersion: user.password_version };
   }
 
-  async loginByName(username) {
+  async loginByName(username, device = null) {
     const find = () => this.db.prepare(
       'SELECT id, username FROM users WHERE username_key = ?'
     ).get(username.toLowerCase());
     const existing = find();
-    if (existing) return existing;
-    return await this.register(username, randomBytes(32).toString('hex')) ?? find();
+    if (existing) {
+      if (device !== null) this.claimPrimaryDevice(existing.id, device);
+      return existing;
+    }
+    const user = await this.register(username, randomBytes(32).toString('hex'), device) ?? find();
+    if (device !== null) this.claimPrimaryDevice(user.id, device);
+    return user;
   }
 
-  createSession(user) {
+  claimPrimaryDevice(userId, device) {
+    this.db.prepare('INSERT INTO primary_devices (user_id, device_hash) VALUES (?,?) ON CONFLICT(user_id) DO NOTHING')
+      .run(userId, digest(device));
+    return this.isPrimaryDevice(userId, device);
+  }
+
+  isPrimaryDevice(userId, device) {
+    const row = this.db.prepare('SELECT device_hash FROM primary_devices WHERE user_id = ?').get(userId);
+    return !!row && timingSafeEqual(Buffer.from(row.device_hash, 'hex'), Buffer.from(digest(device), 'hex'));
+  }
+
+  createSession(user, passwordAuthenticated = false) {
     const token = randomBytes(32).toString('base64url');
     const expires = new Date(Date.now() + SESSION_MS).toISOString();
-    this.db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)')
-      .run(digest(token), user.id, expires);
+    if (passwordAuthenticated) {
+      const inserted = this.db.prepare(`INSERT INTO sessions (token_hash, user_id, expires_at, password_authenticated, password_version)
+        SELECT ?, id, ?, 1, password_version FROM users WHERE id = ? AND password_version = ?`)
+        .run(digest(token), expires, user.id, user.passwordVersion);
+      if (!inserted.changes) throw Object.assign(new Error('La clave cambió; vuelve a entrar'), { status: 401 });
+    } else {
+      this.db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)')
+        .run(digest(token), user.id, expires);
+    }
     return { token, expiresAt: expires };
   }
 
   session(token) {
-    return this.db.prepare(`SELECT u.id, u.username, u.wins, u.losses, u.draws, s.expires_at
+    return this.db.prepare(`SELECT u.id, u.username, u.combat_wins AS wins, u.combat_losses AS losses, u.combat_draws AS draws, s.expires_at, s.password_authenticated
       FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = ? AND s.expires_at > ?`).get(digest(token), new Date().toISOString()) ?? null;
+      WHERE s.token_hash = ? AND s.expires_at > ? AND
+      (s.password_authenticated = 0 OR s.password_version = u.password_version)`).get(digest(token), new Date().toISOString()) ?? null;
+  }
+
+  accountDetails(userId) {
+    return this.db.prepare('SELECT email, phone FROM account_details WHERE user_id = ?').get(userId) ?? { email: '', phone: '' };
+  }
+
+  updateAccountDetails(userId, changes) {
+    return this.transaction(() => {
+      const current = this.accountDetails(userId);
+      const email = changes.email === undefined ? current.email : changes.email;
+      const phone = changes.phone === undefined ? current.phone : changes.phone;
+      this.db.prepare(`INSERT INTO account_details (user_id, email, phone) VALUES (?,?,?)
+        ON CONFLICT(user_id) DO UPDATE SET email = excluded.email, phone = excluded.phone`).run(userId, email, phone);
+      return { email, phone };
+    });
+  }
+
+  async changePassword(userId, token, currentPassword, newPassword) {
+    const user = this.db.prepare('SELECT password_salt, password_hash FROM users WHERE id = ?').get(userId);
+    if (!user) throw new Error('Cuenta no encontrada');
+    const expected = Buffer.from(user.password_hash, 'hex');
+    const actual = await scrypt(currentPassword, user.password_salt, 64);
+    if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return false;
+    const salt = randomBytes(16).toString('hex');
+    const hash = (await scrypt(newPassword, salt, 64)).toString('hex');
+    return this.transaction(() => {
+      const session = this.session(token);
+      if (!session || session.id !== userId || !session.password_authenticated) {
+        throw Object.assign(new Error('Sesión inválida o vencida'), { status: 401 });
+      }
+      const updated = this.db.prepare(`UPDATE users SET password_salt = ?, password_hash = ?, password_version = password_version + 1
+        WHERE id = ? AND password_salt = ? AND password_hash = ?`).run(salt, hash, userId, user.password_salt, user.password_hash);
+      if (!updated.changes) throw Object.assign(new Error('La clave cambió; vuelve a intentarlo'), { status: 409 });
+      this.db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(userId, digest(token));
+      this.db.prepare('UPDATE sessions SET password_version = password_version + 1 WHERE user_id = ? AND token_hash = ?')
+        .run(userId, digest(token));
+      return true;
+    });
+  }
+
+  accountProfile(user) {
+    let row = this.db.prepare('SELECT profile_json FROM account_profiles WHERE user_id = ?').get(user.id);
+    if (!row) {
+      const initial = newAccountProfile(user.username);
+      this.db.prepare('INSERT INTO account_profiles (user_id, profile_json) VALUES (?,?) ON CONFLICT(user_id) DO NOTHING')
+        .run(user.id, JSON.stringify(initial));
+      row = this.db.prepare('SELECT profile_json FROM account_profiles WHERE user_id = ?').get(user.id);
+    }
+    const profile = JSON.parse(row.profile_json);
+    if (profile.decoracionPrueba === undefined) profile.decoracionPrueba = crearEstadoComprasPrueba();
+    const stats = this.db.prepare('SELECT username, combat_wins, combat_losses, combat_draws FROM users WHERE id = ?').get(user.id);
+    profile.name = stats.username;
+    profile.wins = stats.combat_wins; profile.losses = stats.combat_losses; profile.draws = stats.combat_draws;
+    profile.photo = this.accountPhoto(user.id);
+    profile.team = profile.teams[profile.activeTeam];
+    const today = Math.floor(Date.now() / 86400000);
+    if (profile.tasks.day < today) rollTasks(profile, today);
+    return profile;
+  }
+
+  accountPhoto(userId) {
+    return this.db.prepare('SELECT photo FROM account_photos WHERE user_id = ?').get(userId)?.photo ?? null;
+  }
+
+  accountProfileSnapshot(user) {
+    const profile = this.accountProfile(user);
+    const { revision } = this.db.prepare('SELECT revision FROM account_profiles WHERE user_id = ?').get(user.id);
+    return { profile, revision };
+  }
+
+  setAccountPhoto(userId, photo) {
+    if (photo === null) this.db.prepare('DELETE FROM account_photos WHERE user_id = ?').run(userId);
+    else this.db.prepare(`INSERT INTO account_photos (user_id, photo) VALUES (?,?)
+      ON CONFLICT(user_id) DO UPDATE SET photo = excluded.photo`).run(userId, photo);
+  }
+
+  accountProfileAction(user, actionId, action) {
+    return this.transaction(() => {
+      const actionJson = JSON.stringify(action);
+      const previous = this.db.prepare(
+        'SELECT action_json, result_json FROM account_profile_actions WHERE user_id = ? AND action_id = ?'
+      ).get(user.id, actionId);
+      if (previous) {
+        if (previous.action_json !== actionJson) throw Object.assign(new Error('Identificador de acción ya utilizado'), { status: 409 });
+        return { ...this.accountProfileSnapshot(user), result: JSON.parse(previous.result_json), replayed: true };
+      }
+      const profile = this.accountProfile(user);
+      const result = applyAccountAction(profile, action);
+      this.db.prepare('UPDATE account_profiles SET profile_json = ?, revision = revision + 1 WHERE user_id = ?')
+        .run(JSON.stringify(profile), user.id);
+      this.db.prepare('INSERT INTO account_profile_actions (user_id, action_id, action_json, result_json) VALUES (?,?,?,?)')
+        .run(user.id, actionId, actionJson, JSON.stringify(result));
+      return { ...this.accountProfileSnapshot(user), result, replayed: false };
+    });
+  }
+
+  accountProfileActionStatus(user, actionId) {
+    const row = this.db.prepare(
+      'SELECT action_json, result_json FROM account_profile_actions WHERE user_id = ? AND action_id = ?'
+    ).get(user.id, actionId);
+    if (!row) return null;
+    return { ...this.accountProfileSnapshot(user), action: JSON.parse(row.action_json), result: JSON.parse(row.result_json) };
   }
 
   logout(token) {
@@ -188,28 +427,26 @@ export class Database {
   }
 
   match(id, userId) {
-    const row = this.db.prepare(`SELECT id, player_a, player_b, result, reason FROM matches
+    const row = this.db.prepare(`SELECT id, player_a, player_b, result, reason, mode FROM matches
       WHERE id = ? AND (player_a = ? OR player_b = ?)`).get(id, userId, userId);
-    if (row) return { id: row.id, side: row.player_a === userId ? 0 : 1, result: row.result, reason: row.reason };
+    if (row) {
+      const rewards = this.db.prepare('SELECT rewards_json FROM combat_rewards WHERE match_id = ? AND user_id = ?').get(id, userId);
+      return { id: row.id, side: row.player_a === userId ? 0 : 1, result: row.result, reason: row.reason, mode: row.mode,
+        ...(rewards ? { rewards: JSON.parse(rewards.rewards_json) } : {}) };
+    }
     const team = this.db.prepare(`SELECT id, player_0, player_1, player_2, player_3, result, reason FROM team_matches
       WHERE id = ? AND (player_0 = ? OR player_1 = ? OR player_2 = ? OR player_3 = ?)`)
       .get(id, userId, userId, userId, userId);
     if (!team) return null;
-    return { id: team.id, side: team.player_0 === userId || team.player_2 === userId ? 0 : 1, result: team.result, reason: team.reason };
+    return { id: team.id, side: team.player_0 === userId || team.player_2 === userId ? 0 : 1, result: team.result, reason: team.reason, mode: 'team' };
   }
 
   recordTeamMatch(id, players, result, reason) {
     this.db.exec('BEGIN');
     try {
-      const inserted = this.db.prepare(
+      this.db.prepare(
         'INSERT INTO team_matches (id, player_0, player_1, player_2, player_3, result, reason) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING'
       ).run(id, ...players.map(player => player.id), result, reason);
-      if (inserted.changes) {
-        for (let i = 0; i < 4; i++) {
-          const column = result === 'draw' ? 'draws' : (result === 'win') === (i % 2 === 0) ? 'wins' : 'losses';
-          this.db.prepare(`UPDATE users SET ${column} = ${column} + 1 WHERE id = ?`).run(players[i].id);
-        }
-      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -217,17 +454,35 @@ export class Database {
     }
   }
 
-  recordMatch(id, players, result, reason) {
+  recordMatch(id, players, result, reason, ranked = false, progress = null) {
     this.db.exec('BEGIN');
     try {
       const inserted = this.db.prepare(
-        'INSERT INTO matches (id, player_a, player_b, result, reason) VALUES (?,?,?,?,?) ON CONFLICT(id) DO NOTHING'
-      ).run(id, players[0].id, players[1].id, result, reason);
-      if (inserted.changes) {
-        const columns = result === 'draw' ? ['draws', 'draws'] :
-          result === 'win' ? ['wins', 'losses'] : ['losses', 'wins'];
+        'INSERT INTO matches (id, player_a, player_b, result, reason, mode) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING'
+      ).run(id, players[0].id, players[1].id, result, reason, ranked ? 'ranked' : 'solo');
+      if (inserted.changes && ranked) {
+        const columns = result === 'draw' ? ['combat_draws', 'combat_draws'] :
+          result === 'win' ? ['combat_wins', 'combat_losses'] : ['combat_losses', 'combat_wins'];
         for (let i = 0; i < 2; i++) {
           this.db.prepare(`UPDATE users SET ${columns[i]} = ${columns[i]} + 1 WHERE id = ?`).run(players[i].id);
+          this.accountProfile(players[i]);
+        }
+        if (progress) {
+          if (!Array.isArray(progress.sides) || progress.sides.length !== 2) throw new Error('Progreso de combate incompleto');
+          for (let i = 0; i < 2; i++) {
+            const player = players[i], profile = this.accountProfile(player);
+            const playerResult = result === 'draw' ? 'draw' : (result === 'win') === (i === 0) ? 'win' : 'lose';
+            const side = progress.sides[i];
+            const rewards = grantCombatRewards(profile, playerResult, progress.field, side.heroIds, side.telemetry, progress.finishedAt);
+            this.db.prepare('UPDATE account_profiles SET profile_json = ?, revision = revision + 1 WHERE user_id = ?')
+              .run(JSON.stringify(profile), player.id);
+            this.db.prepare('INSERT INTO combat_rewards (match_id, user_id, rewards_json) VALUES (?,?,?)')
+              .run(id, player.id, JSON.stringify(rewards));
+          }
+        } else {
+          for (const player of players) {
+            this.db.prepare('UPDATE account_profiles SET revision = revision + 1 WHERE user_id = ?').run(player.id);
+          }
         }
       }
       this.db.exec('COMMIT');

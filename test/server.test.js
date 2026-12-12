@@ -3,22 +3,78 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import crypto from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
-import { unlinkSync } from 'node:fs';
+import { readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import WebSocket from 'ws';
 import { Database } from '../src/db.js';
 import { createServer } from '../src/server.js';
 import { Games } from '../src/games.js';
+import { applyAccountAction, grantCombatRewards, newAccountProfile } from '../src/account-profile.js';
 import { Board, H } from '../build/board.js';
 import { Battle, makeHeroState } from '../build/battle.js';
 import { Rng } from '../build/util.js';
+import { piezas } from '../build/catalogo-tienda.js';
+import { obtenerPrecioPrueba } from '../build/compras-prueba.js';
 
 const team = [
   { id: 'eira', lvl: 1, sk: [0, 0, 0] },
   { id: 'aodh', lvl: 1, sk: [0, 0, 0] }
 ];
+const testDatabaseKey = '1'.repeat(64);
+const photo = 'data:image/jpeg;base64,' +
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/' +
+  '2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAEAAQADASIAAhEBAxEB/' +
+  '8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/' +
+  '2gAMAwEAAhEDEQA/AIy' + 'A'.repeat(511) + 'B//9k=';
+
+test('la base de cuentas se cifra y solo se abre con la clave correcta', async () => {
+  const path = join(tmpdir(), `alondra-cifrada-${randomUUID()}.sqlite`);
+  let db;
+  try {
+    assert.throws(() => new Database(path, null), /DATABASE_KEY/);
+    db = new Database(path, testDatabaseKey);
+    db.init();
+    const user = await db.register('UsuarioDePrueba', 'clave-de-prueba');
+    db.setAccountPhoto(user.id, 'foto-de-prueba');
+    db.accountProfileSnapshot(user);
+    db.close(); db = null;
+    const contents = readFileSync(path);
+    assert.notEqual(contents.subarray(0, 16).toString('utf8'), 'SQLite format 3\u0000');
+    assert.equal(contents.includes(Buffer.from('UsuarioDePrueba')), false);
+    assert.equal(contents.includes(Buffer.from('foto-de-prueba')), false);
+    assert.throws(() => new Database(path, '2'.repeat(64)), /No se pudo abrir la base cifrada/);
+    const plain = new DatabaseSync(path, { readOnly: true });
+    try { assert.throws(() => plain.prepare('SELECT * FROM users').all()); }
+    finally { plain.close(); }
+    db = new Database(path, testDatabaseKey);
+    db.init();
+    assert.equal(db.userByName('UsuarioDePrueba').id, user.id);
+    assert.equal(db.accountPhoto(user.id), 'foto-de-prueba');
+  } finally {
+    if (db) db.close();
+    try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+});
+
+test('una base anterior sin cifrar no se modifica al intentar abrirla', () => {
+  const path = join(tmpdir(), `alondra-anterior-${randomUUID()}.sqlite`);
+  try {
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE ejemplo (valor TEXT); INSERT INTO ejemplo VALUES ('dato-anterior')");
+    old.close();
+    const before = readFileSync(path);
+    assert.throws(() => new Database(path, testDatabaseKey), /No se pudo abrir la base cifrada/);
+    assert.deepEqual(readFileSync(path), before);
+    const check = new DatabaseSync(path, { readOnly: true });
+    try { assert.equal(check.prepare('SELECT valor FROM ejemplo').get().valor, 'dato-anterior'); }
+    finally { check.close(); }
+  } finally {
+    try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+});
 
 test('el motor del servidor utiliza un tablero de doce filas', () => {
   const board = new Board(new Rng(1));
@@ -29,6 +85,16 @@ test('el motor del servidor utiliza un tablero de doce filas', () => {
   assert.equal(board.topRow(), 1);
   board.grid[board.idx(0, 0)] = board.newGem();
   assert.equal(board.topRow(), 12);
+});
+
+test('al cerrar el servidor las desconexiones pendientes no consultan la base', () => {
+  const games = new Games({});
+  const user = { id: 'cuenta', username: 'Jugador' };
+  const socket = { terminate() { games.disconnect(user, socket); } };
+  games.connections.set(user.id, { user, socket });
+  games.social.presence = () => { throw new Error('No debe consultar la base al cerrar'); };
+  games.close();
+  assert.equal(games.connections.size, 0);
 });
 
 test('Combate sortea todas las parejas desde tres inscritos y conserva al jugador impar', async () => {
@@ -387,7 +453,7 @@ async function setup(options = {}) {
   async function request(path, body, token, method = 'POST') {
     const response = await fetch(base + path, {
       method,
-      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      headers: { 'content-type': options.authoritativeProfiles ? 'application/json; alondra-profile=1' : 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {})
     });
     return { status: response.status, body: await response.json() };
@@ -399,7 +465,7 @@ async function setup(options = {}) {
     let notify = () => {};
     socket.on('message', data => { queue.push(JSON.parse(data.toString())); notify(); });
     await once(socket, 'open');
-    socket.send(JSON.stringify({ type: 'auth', token }));
+    socket.send(JSON.stringify({ type: 'auth', token, ...(options.authoritativeProfiles ? { profileProtocol: 1 } : {}) }));
     async function wait(type, predicate = () => true, timeout = 15000) {
       const deadline = Date.now() + timeout;
       while (true) {
@@ -428,12 +494,562 @@ async function setup(options = {}) {
   };
 }
 
+test('una base anterior conserva el perfil al añadir la revisión', () => {
+  const db = new Database(':memory:');
+  try {
+    const user = { id: randomUUID(), username: 'Anterior' };
+    const profile = newAccountProfile(user.username);
+    profile.gold = 765;
+    db.db.exec('CREATE TABLE account_profiles (user_id TEXT PRIMARY KEY, profile_json TEXT NOT NULL)');
+    db.db.prepare('INSERT INTO account_profiles (user_id, profile_json) VALUES (?, ?)').run(user.id, JSON.stringify(profile));
+    db.init();
+    db.db.prepare(`INSERT INTO users (id, username, username_key, password_salt, password_hash) VALUES (?, ?, ?, ?, ?)`)
+      .run(user.id, user.username, user.username.toLowerCase(), 'prueba', 'prueba');
+    assert.equal(db.accountProfileSnapshot(user).profile.gold, 765);
+    assert.equal(db.accountProfileSnapshot(user).revision, 0);
+    db.init();
+    assert.equal(db.accountProfileSnapshot(user).profile.gold, 765);
+  } finally { db.close(); }
+});
+
+test('una sesión antigua no obtiene acceso a los datos protegidos tras la actualización', () => {
+  const db = new Database(':memory:'), token = 'a'.repeat(43), id = randomUUID();
+  try {
+    db.db.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL, username_key TEXT UNIQUE NOT NULL,
+      password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, wins INTEGER NOT NULL DEFAULT 0,
+      losses INTEGER NOT NULL DEFAULT 0, draws INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL);`);
+    db.db.prepare('INSERT INTO users (id, username, username_key, password_salt, password_hash) VALUES (?,?,?,?,?)')
+      .run(id, 'Anterior', 'anterior', 'salt', 'hash');
+    db.db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)')
+      .run(crypto.createHash('sha256').update(token).digest('hex'), id, '2999-01-01T00:00:00.000Z');
+    db.init();
+    assert.equal(db.session(token).password_authenticated, 0);
+    db.init();
+    assert.equal(db.session(token).id, id);
+  } finally { db.close(); }
+});
+
+test('el perfil de cuenta valida acciones, las aísla y evita repetirlas', async () => {
+  const app = await setup();
+  try {
+    const a = (await app.request('/name-login', { username: 'PerfilA' })).body;
+    const b = (await app.request('/name-login', { username: 'PerfilB' })).body;
+    assert.equal(a.settingsSync, true);
+    assert.equal(a.teamSync, true);
+    assert.equal((await app.request('/me', null, a.token, 'GET')).body.settingsSync, true);
+    assert.equal((await app.request('/me', null, a.token, 'GET')).body.teamSync, true);
+    const get = token => app.request('/account-profile', null, token, 'GET');
+    const action = (token, id, operation) => app.request('/account-profile/actions', { id, action: operation }, token);
+    assert.equal((await get()).status, 401);
+    const initial = (await get(a.token)).body.profile;
+    assert.equal((await get(a.token)).body.revision, 0);
+    assert.equal(initial.gold, 300);
+    assert.equal(initial.gems, 10);
+    assert.equal(initial.name, 'PerfilA');
+    assert.ok(Object.keys(initial.owned).length > 20);
+    assert.deepEqual(initial.team, ['eira', 'aodh']);
+
+    const dailyId = randomUUID();
+    const daily = await action(a.token, dailyId, { type: 'daily_offer', gold: 999999 });
+    assert.equal(daily.status, 200);
+    assert.equal(daily.body.profile.gold, 450);
+    assert.equal(daily.body.profile.gems, 12);
+    assert.equal(daily.body.replayed, false);
+    assert.equal(daily.body.revision, 1);
+    assert.equal((await action(a.token, randomUUID(), { type: 'daily_offer' })).status, 400);
+    assert.equal((await action(a.token, randomUUID(), { type: 'set_gold', value: 999999 })).status, 400);
+    const exchange = await action(a.token, randomUUID(), { type: 'exchange_gems', pack: 0 });
+    assert.equal(exchange.body.profile.gold, 750);
+    assert.equal(exchange.body.profile.gems, 7);
+    assert.equal(exchange.body.revision, 2);
+    const replay = await action(a.token, dailyId, { type: 'daily_offer', gold: 999999 });
+    assert.equal(replay.body.replayed, true);
+    assert.equal(replay.body.profile.gold, 750);
+    assert.equal(replay.body.revision, 2);
+    assert.equal((await get(b.token)).body.revision, 0);
+    const spinId = randomUUID();
+    const spin = await action(a.token, spinId, { type: 'tavern_spin' });
+    const recovered = await app.request(`/account-profile/actions/${spinId}`, null, a.token, 'GET');
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(recovered.body.action, { type: 'tavern_spin' });
+    assert.deepEqual(recovered.body.result, spin.body.result);
+    assert.equal(recovered.body.revision, spin.body.revision);
+    assert.equal((await app.request(`/account-profile/actions/${spinId}`, null, b.token, 'GET')).status, 404);
+    assert.equal((await app.request(`/account-profile/actions/${spinId}`, null, null, 'GET')).status, 401);
+    assert.equal((await app.request(`/account-profile/actions/${randomUUID()}`, null, a.token, 'GET')).status, 404);
+    assert.equal((await app.request('/account-profile/actions/00000000-0000-0000-0000-000000000000', null, a.token, 'GET')).status, 400);
+    assert.equal((await action(a.token, dailyId, { type: 'exchange_gems', pack: 0 })).status, 409);
+
+    const upgraded = await action(a.token, randomUUID(), { type: 'upgrade_skill', hero: 'eira', skill: 0 });
+    assert.equal(upgraded.body.profile.gold, spin.body.profile.gold - 100);
+    assert.deepEqual(upgraded.body.profile.owned.eira.sk, [1, 0, 0]);
+    const laterRecovery = (await app.request(`/account-profile/actions/${spinId}`, null, a.token, 'GET')).body;
+    assert.deepEqual(laterRecovery.result, spin.body.result);
+    assert.equal(laterRecovery.revision, upgraded.body.revision);
+    assert.equal(laterRecovery.profile.gold, upgraded.body.profile.gold);
+    assert.equal((await action(a.token, randomUUID(), { type: 'upgrade_skill', hero: 'eira', skill: 0 })).status, 400);
+    assert.equal((await action(a.token, randomUUID(), { type: 'equip_hero', team: 0, slot: 1, hero: 'no_existe' })).status, 400);
+    const equipped = await action(a.token, randomUUID(), { type: 'equip_hero', team: 0, slot: 1, hero: 'eira' });
+    assert.deepEqual(equipped.body.profile.team, ['aodh', 'eira']);
+    assert.deepEqual((await get(a.token)).body.profile.team, ['aodh', 'eira']);
+    assert.equal((await get(b.token)).body.profile.gold, 300);
+    assert.deepEqual((await get(b.token)).body.profile.team, ['eira', 'aodh']);
+    await action(a.token, randomUUID(), { type: 'equip_hero', team: 1, slot: 0, hero: 'garland' });
+    await action(a.token, randomUUID(), { type: 'equip_hero', team: 1, slot: 1, hero: 'halia' });
+    await action(a.token, randomUUID(), { type: 'activate_team', team: 1 });
+    const swapId = randomUUID();
+    await action(a.token, swapId, { type: 'swap_team' });
+    assert.deepEqual((await action(a.token, swapId, { type: 'swap_team' })).body.profile.team, ['halia', 'garland']);
+    await action(a.token, randomUUID(), { type: 'set_field', field: 1 });
+    await action(a.token, randomUUID(), { type: 'set_sound', value: false });
+    await action(a.token, randomUUID(), { type: 'set_difficulty', value: 3 });
+    const sameAccount = (await app.request('/name-login', { username: 'PerfilA' })).body;
+    assert.deepEqual((await get(sameAccount.token)).body.profile.team, ['halia', 'garland']);
+    assert.equal((await get(sameAccount.token)).body.profile.field, 1);
+    assert.deepEqual(
+      (({ sound, difficulty }) => ({ sound, difficulty }))((await get(sameAccount.token)).body.profile),
+      { sound: false, difficulty: 3 }
+    );
+    assert.deepEqual(
+      (({ sound, difficulty }) => ({ sound, difficulty }))((await get(b.token)).body.profile),
+      { sound: true, difficulty: 2 }
+    );
+    app.db.recordMatch(randomUUID(), [a.user, b.user], 'win', 'normal', true);
+    assert.equal((await get(a.token)).body.profile.wins, 1);
+    assert.equal((await get(b.token)).body.profile.losses, 1);
+    assert.equal((await action(a.token, 'invalid', { type: 'daily_offer' })).status, 400);
+  } finally { await app.close(); }
+});
+
+test('la decoración se guarda por cuenta y valida compras y modificaciones', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const a = (await app.request('/name-login', { username: 'DecorA' })).body;
+    const b = (await app.request('/name-login', { username: 'DecorB' })).body;
+    const action = (token, operation, id = randomUUID()) =>
+      app.request('/account-profile/actions', { id, action: operation }, token);
+    const get = async token => (await app.request('/account-profile', null, token, 'GET')).body.profile.decoracionPrueba;
+    const landscape = piezas.find(p => p.categoria === 'Paisajes').imagen;
+    const furniture = piezas.find(p => p.categoria === 'Muebles').imagen;
+    const price = obtenerPrecioPrueba(landscape);
+    const id = randomUUID(), buy = { type: 'decor_buy', piece: landscape };
+    const first = await action(a.token, buy, id);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.profile.decoracionPrueba.saldos[price.moneda], 1000000 - price.cantidad);
+    const replay = await action(a.token, buy, id);
+    assert.deepEqual(replay.body.profile.decoracionPrueba, first.body.profile.decoracionPrueba);
+    assert.equal((await action(a.token, buy)).status, 400);
+    assert.equal((await action(b.token, { type: 'decor_use', piece: landscape, unit: 1 })).status, 400);
+    assert.deepEqual((await get(b.token)).piezas, []);
+    assert.equal((await action(a.token, { type: 'decor_use', piece: landscape, unit: 1 })).status, 200);
+    assert.equal((await action(a.token, { type: 'decor_buy', piece: furniture })).status, 200);
+    assert.equal((await action(a.token, { type: 'decor_use', piece: furniture, unit: 1 })).status, 200);
+    const object = { piezaId: furniture, unidad: 1, x: 0.3, y: 0.8, ancho: 0.5, bloqueado: true };
+    assert.equal((await action(a.token, { type: 'decor_update', object })).status, 200);
+    assert.equal((await action(a.token, { type: 'decor_update', object: { ...object, x: 0.9 } })).status, 400);
+    assert.equal((await action(a.token, { type: 'decor_remove', piece: furniture, unit: 1 })).status, 400);
+    const anotherSession = (await app.request('/name-login', { username: 'DecorA' })).body;
+    const saved = await get(anotherSession.token);
+    assert.equal(saved.decoracion.paisaje, landscape);
+    assert.deepEqual(saved.decoracion.objetos, [object]);
+    assert.equal((await action(a.token, { type: 'decor_update', object: { ...object, bloqueado: false } })).status, 200);
+    assert.equal((await action(a.token, { type: 'decor_remove', piece: furniture, unit: 1 })).status, 200);
+    assert.deepEqual((await get(anotherSession.token)).decoracion.objetos, []);
+  } finally { await app.close(); }
+});
+
+test('la decoración persiste al cerrar y reabrir la base de datos', async () => {
+  const path = join(tmpdir(), `alondra-decor-${randomUUID()}.sqlite`);
+  let db = new Database(path, testDatabaseKey);
+  try {
+    db.init();
+    const user = await db.loginByName('DecorPersistente');
+    const piece = piezas.find(p => p.categoria === 'Aros').imagen;
+    db.accountProfileAction(user, randomUUID(), { type: 'decor_buy', piece });
+    db.accountProfileAction(user, randomUUID(), { type: 'decor_use', piece, unit: 1 });
+    const saved = db.accountProfile(user).decoracionPrueba;
+    db.close(); db = null;
+    db = new Database(path, testDatabaseKey);
+    db.init();
+    assert.deepEqual(db.accountProfile(user).decoracionPrueba, saved);
+  } finally {
+    if (db) db.close();
+    unlinkSync(path);
+  }
+});
+
+test('el modo autoritativo exige un cliente compatible en HTTP y WebSocket', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const oldLogin = await fetch(app.base + '/name-login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'ClienteNuevo' }),
+    });
+    assert.equal(oldLogin.status, 426);
+    assert.match((await oldLogin.json()).error, /Actualiza/);
+    const account = (await app.request('/name-login', { username: 'ClienteNuevo' })).body;
+    const oldMe = await fetch(app.base + '/me', { headers: { authorization: `Bearer ${account.token}` } });
+    assert.equal(oldMe.status, 426);
+    const socket = new WebSocket(app.base.replace('http:', 'ws:') + '/ws');
+    await once(socket, 'open');
+    socket.send(JSON.stringify({ type: 'auth', token: account.token }));
+    const [code, reason] = await once(socket, 'close');
+    assert.equal(code, 4003);
+    assert.match(reason.toString(), /Actualiza/);
+    assert.equal((await app.request('/me', null, account.token, 'GET')).body.progressSync, true);
+  } finally { await app.close(); }
+});
+
+test('los datos personales y el cambio de clave permanecen desactivados por defecto', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const account = (await app.request('/register', { username: 'Protegida', password: 'clave-anterior' })).body;
+    assert.equal((await app.request('/account-details', null, account.token, 'GET')).status, 403);
+    assert.equal((await app.request('/account-details', { email: 'prueba@example.invalid' }, account.token)).status, 403);
+    assert.equal((await app.request('/account-password',
+      { currentPassword: 'clave-anterior', newPassword: 'clave-nueva' }, account.token)).status, 403);
+    assert.equal((await app.request('/me', null, account.token, 'GET')).body.accountDetailsSync, undefined);
+    assert.equal((await app.request('/login', { username: 'Protegida', password: 'clave-anterior' })).status, 200);
+  } finally { await app.close(); }
+});
+
+test('la futura edición requiere clave y protege datos, cambios de clave y sesiones', async () => {
+  const app = await setup({ authoritativeProfiles: true, accountDetailsEnabled: true });
+  try {
+    const account = (await app.request('/register', { username: 'Protegida', password: 'clave-anterior' })).body;
+    const extra = (await app.request('/login', { username: 'Protegida', password: 'clave-anterior' })).body;
+    const nameOnly = (await app.request('/name-login', { username: 'Protegida' })).body;
+    const other = (await app.request('/register', { username: 'Otra', password: 'otra-clave' })).body;
+    assert.equal((await app.request('/me', null, nameOnly.token, 'GET')).body.accountDetailsSync, undefined);
+    assert.equal((await app.request('/account-details', null, nameOnly.token, 'GET')).status, 403);
+    assert.equal((await app.request('/account-details', { email: 'prueba@example.invalid' }, nameOnly.token)).status, 403);
+    assert.equal((await app.request('/account-password',
+      { currentPassword: 'clave-anterior', newPassword: 'clave-ajena' }, nameOnly.token)).status, 403);
+    assert.equal((await app.request('/me', null, account.token, 'GET')).body.accountDetailsSync, true);
+    assert.equal((await app.request('/account-details', { email: 'inválido' }, account.token)).status, 400);
+    assert.equal((await app.request('/account-details', { phone: 'texto' }, account.token)).status, 400);
+    const updated = await app.request('/account-details', { email: 'prueba@example.invalid', phone: '+123 456' }, account.token);
+    assert.deepEqual(updated.body.details, { email: 'prueba@example.invalid', phone: '+123 456' });
+    assert.deepEqual((await app.request('/account-details', null, other.token, 'GET')).body.details, { email: '', phone: '' });
+    assert.equal((await app.request('/account-password',
+      { currentPassword: 'incorrecta', newPassword: 'clave-nueva' }, account.token)).status, 403);
+    const pendingOldLogin = await app.db.login('Protegida', 'clave-anterior');
+    assert.equal((await app.request('/account-password',
+      { currentPassword: 'clave-anterior', newPassword: 'clave-nueva' }, account.token)).status, 200);
+    assert.throws(() => app.db.createSession(pendingOldLogin, true), /La clave cambió/);
+    assert.equal((await app.request('/me', null, extra.token, 'GET')).status, 401);
+    assert.equal((await app.request('/me', null, nameOnly.token, 'GET')).status, 401);
+    assert.equal((await app.request('/account-details', null, account.token, 'GET')).body.details.email, 'prueba@example.invalid');
+    assert.equal((await app.request('/login', { username: 'Protegida', password: 'clave-anterior' })).status, 401);
+    assert.equal((await app.request('/login', { username: 'Protegida', password: 'clave-nueva' })).status, 200);
+  } finally { await app.close(); }
+});
+
+test('el progreso de cuenta y la idempotencia sobreviven al reinicio de SQLite', async () => {
+  const path = join(tmpdir(), `alondra-profile-${randomUUID()}.sqlite`);
+  let db = new Database(path, testDatabaseKey);
+  try {
+    db.init();
+    const user = await db.loginByName('Persistente', 'a'.repeat(64));
+    db.setAccountPhoto(user.id, photo);
+    const id = randomUUID(), action = { type: 'complete_tutorial' };
+    assert.equal(db.accountProfileAction(user, id, action).profile.gold, 700);
+    db.close();
+    db = new Database(path, testDatabaseKey);
+    db.init();
+    assert.equal(db.isPrimaryDevice(user.id, 'a'.repeat(64)), true);
+    assert.equal(db.isPrimaryDevice(user.id, 'b'.repeat(64)), false);
+    assert.equal(db.accountPhoto(user.id), photo);
+    assert.equal(db.accountProfile(user).gold, 700);
+    const retry = db.accountProfileAction(user, id, action);
+    assert.equal(retry.replayed, true);
+    assert.equal(retry.profile.gold, 700);
+    assert.equal(retry.revision, 1);
+    assert.deepEqual(db.accountProfileActionStatus(user, id).action, action);
+    assert.equal(db.accountProfileActionStatus(user, id).revision, 1);
+    assert.throws(() => db.accountProfileAction(user, randomUUID(), action), /ya completado/);
+  } finally { db.close(); unlinkSync(path); }
+});
+
+test('sincroniza la foto por cuenta y rechaza imágenes inválidas o demasiado grandes', async () => {
+  const app = await setup();
+  try {
+    const first = (await app.request('/name-login', { username: 'FotoA', device: 'a'.repeat(64) })).body;
+    const second = (await app.request('/name-login', { username: 'FotoA', device: 'b'.repeat(64) })).body;
+    const other = (await app.request('/name-login', { username: 'FotoB', device: 'b'.repeat(64) })).body;
+    assert.equal(first.photoSync, true);
+    assert.equal((await app.request('/account-photo', null, null, 'GET')).status, 401);
+    assert.equal((await app.request('/account-photo', { photo }, first.token)).body.photo, photo);
+    assert.equal((await app.request('/account-photo', null, second.token, 'GET')).body.photo, photo);
+    assert.equal((await app.request('/account-photo', null, other.token, 'GET')).body.photo, null);
+    assert.equal((await app.request('/account-profile', null, first.token, 'GET')).body.profile.photo, photo);
+    const bytes = Buffer.from(photo.split(',')[1], 'base64');
+    const frame = bytes.indexOf(Buffer.from([0xff, 0xc0]));
+    assert.ok(frame > 0);
+    bytes.writeUInt16BE(128, frame + 5);
+    const wrongSize = 'data:image/jpeg;base64,' + bytes.toString('base64');
+    assert.equal((await app.request('/account-photo', { photo: wrongSize }, first.token)).status, 400);
+    assert.equal((await app.request('/account-photo', { photo: 'data:image/jpeg;base64,AAAA' }, first.token)).status, 400);
+    assert.equal((await app.request('/account-photo', { photo: 'data:image/jpeg;base64,' + 'A'.repeat(200000) }, first.token)).status, 413);
+    assert.equal((await app.request('/account-photo', null, first.token, 'GET')).body.photo, photo);
+    assert.equal((await app.request('/account-photo', { photo: null }, first.token)).body.photo, null);
+  } finally { await app.close(); }
+});
+
+test('identifica el dispositivo principal por cuenta y no lo cambia en accesos posteriores', async () => {
+  const app = await setup();
+  try {
+    const first = 'a'.repeat(64), second = 'b'.repeat(64);
+    const a = await app.request('/name-login', { username: 'Dispositivo', device: first });
+    const b = await app.request('/name-login', { username: 'dispositivo', device: second });
+    assert.equal(a.body.primaryDevice, true);
+    assert.equal(b.body.primaryDevice, false);
+    assert.equal(a.body.user.id, b.body.user.id);
+    assert.equal((await app.request('/device-status', { device: first }, a.body.token)).body.primaryDevice, true);
+    assert.equal((await app.request('/device-status', { device: second }, b.body.token)).body.primaryDevice, false);
+    assert.equal((await app.request('/device-status', { device: first })).status, 401);
+    assert.equal((await app.request('/device-status', { device: 'incorrecto' }, a.body.token)).status, 400);
+    assert.equal((await app.request('/name-login', { username: 'Otro', device: 'incorrecto' })).status, 400);
+    const row = app.db.db.prepare('SELECT device_hash FROM primary_devices WHERE user_id = ?').get(a.body.user.id);
+    assert.notEqual(row.device_hash, first);
+    assert.match(row.device_hash, /^[a-f0-9]{64}$/);
+    const legacy = (await app.request('/name-login', { username: 'Anterior' })).body;
+    assert.equal((await app.request('/device-status', { device: second }, legacy.token)).body.primaryDevice, true);
+    assert.equal((await app.request('/device-status', { device: first }, legacy.token)).body.primaryDevice, false);
+  } finally { await app.close(); }
+});
+
+test('dos creaciones simultáneas de la misma cuenta solo asignan un dispositivo principal', async () => {
+  const app = await setup();
+  try {
+    const [a, b] = await Promise.all([
+      app.request('/name-login', { username: 'Simultaneo', device: 'a'.repeat(64) }),
+      app.request('/name-login', { username: 'simultaneo', device: 'b'.repeat(64) }),
+    ]);
+    assert.equal(a.body.user.id, b.body.user.id);
+    assert.deepEqual([a.body.primaryDevice, b.body.primaryDevice].sort(), [false, true]);
+  } finally { await app.close(); }
+});
+
+test('la ruleta usa el día del servidor y no cobra cuando faltan gemas', () => {
+  const profile = newAccountProfile('Ruleta');
+  const spin = () => applyAccountAction(profile, { type: 'tavern_spin' }, 200 * 86400000, () => 0);
+  assert.deepEqual(spin(), { gold: 50, gems: 0 });
+  assert.equal(profile.gems, 10);
+  spin(); spin(); spin();
+  assert.equal(profile.gems, 1);
+  assert.throws(spin, /Gemas insuficientes/);
+  assert.equal(profile.gems, 1);
+  assert.equal(profile.gold, 500);
+  applyAccountAction(profile, { type: 'tavern_spin' }, 201 * 86400000, () => 0);
+  assert.equal(profile.gems, 1);
+  assert.equal(profile.gold, 550);
+});
+
+test('las recompensas de Combate se guardan por cuenta, son atómicas e idempotentes', async () => {
+  const app = await setup();
+  try {
+    const a = (await app.request('/name-login', { username: 'PremioA' })).body;
+    const b = (await app.request('/name-login', { username: 'PremioB' })).body;
+    const id = randomUUID(), now = Date.now(), day = Math.floor(now / 86400000);
+    const progress = { field: 0, finishedAt: now, sides: [
+      { heroIds: ['eira', 'aodh'], telemetry: { day, combos: 3, casts: 5, bestCombo: 8 } },
+      { heroIds: ['eira', 'aodh'], telemetry: { day, combos: 1, casts: 2, bestCombo: 6 } }
+    ] };
+    const broken = structuredClone(progress);
+    broken.sides[1].heroIds = ['eira', 'inexistente'];
+    assert.throws(() => app.db.recordMatch(id, [a.user, b.user], 'win', 'normal', true, broken), /Personajes/);
+    assert.equal(app.db.match(id, a.user.id), null);
+    assert.equal(app.db.accountProfile(a.user).wins, 0);
+    assert.equal(app.db.accountProfile(a.user).gold, 300);
+    assert.equal(app.db.accountProfileSnapshot(a.user).revision, 0);
+    app.db.recordMatch(id, [a.user, b.user], 'win', 'normal', true, progress);
+    const aReward = app.db.match(id, a.user.id).rewards;
+    const bReward = app.db.match(id, b.user.id).rewards;
+    assert.ok(aReward.gold >= 70 && aReward.gold <= 100);
+    assert.deepEqual([aReward.xp, aReward.heroXp], [50, 40]);
+    assert.deepEqual([bReward.gold, bReward.xp, bReward.heroXp], [20, 15, 15]);
+    const winner = app.db.accountProfile(a.user), loser = app.db.accountProfile(b.user);
+    assert.equal(winner.gold, 300 + aReward.gold);
+    assert.equal(winner.wins, 1);
+    assert.deepEqual(winner.tasks.prog, [1, 3, 5]);
+    assert.equal(winner.bestCombo, 8);
+    assert.equal(winner.owned.eira.xp, 40);
+    assert.equal(app.db.accountProfileSnapshot(a.user).revision, 1);
+    assert.equal(app.db.accountProfileSnapshot(b.user).revision, 1);
+    assert.equal(loser.losses, 1);
+    assert.deepEqual(loser.tasks.prog, [0, 1, 2]);
+    assert.equal(loser.bestCombo, 6);
+    app.db.recordMatch(id, [a.user, b.user], 'win', 'normal', true, progress);
+    assert.deepEqual(app.db.match(id, a.user.id).rewards, aReward);
+    assert.equal(app.db.accountProfile(a.user).gold, winner.gold);
+    assert.equal(app.db.accountProfile(a.user).wins, 1);
+    assert.equal(app.db.accountProfileSnapshot(a.user).revision, 1);
+    const actionId = randomUUID();
+    const claim = await app.request('/account-profile/actions', { id: actionId, action: { type: 'claim_task', task: 0 } }, a.token);
+    assert.equal(claim.body.profile.gold, winner.gold + 120);
+    assert.equal((await app.request('/account-profile/actions',
+      { id: randomUUID(), action: { type: 'claim_task', task: 0 } }, a.token)).status, 400);
+    assert.equal((await app.request(`/matches/${id}`, null, a.token, 'GET')).body.match.rewards.gold, aReward.gold);
+    const beforeDuel = app.db.accountProfile(b.user);
+    const duelId = randomUUID();
+    app.db.recordMatch(duelId, [a.user, b.user], 'win', 'normal', false, progress);
+    assert.deepEqual(app.db.accountProfile(b.user), beforeDuel);
+    assert.equal(app.db.match(duelId, b.user.id).rewards, undefined);
+  } finally { await app.close(); }
+});
+
+test('las recompensas respetan empates, subidas de nivel y el límite de héroes', () => {
+  const profile = newAccountProfile('Niveles');
+  profile.xp = 100;
+  profile.owned.eira = { lvl: 10, xp: 49, sk: [0, 0, 0] };
+  profile.owned.aodh = { lvl: 9, xp: 310, sk: [0, 0, 0] };
+  profile.tasks = { day: 199, prog: [1, 3, 5], claimed: [true, true, true] };
+  const rewards = grantCombatRewards(profile, 'draw', 1, ['eira', 'aodh'],
+    { day: 199, combos: 3, casts: 5, bestCombo: 3 }, 200 * 86400000, () => 0);
+  assert.deepEqual([rewards.gold, rewards.xp, rewards.heroXp], [46, 30, 25]);
+  assert.equal(rewards.levelUp, true);
+  assert.deepEqual(rewards.heroUps, ['aodh']);
+  assert.equal(profile.lvl, 2);
+  assert.equal(profile.xp, 10);
+  assert.equal(profile.owned.eira.xp, 49);
+  assert.equal(profile.owned.aodh.lvl, 10);
+  assert.equal(profile.owned.aodh.xp, 15);
+  assert.deepEqual(profile.tasks, { day: 200, prog: [0, 0, 0], claimed: [false, false, false] });
+});
+
+test('las recompensas atrasadas no eliminan las tareas de un día posterior', () => {
+  const profile = newAccountProfile('DiaNuevo');
+  profile.tasks = { day: 201, prog: [1, 2, 4], claimed: [true, false, false] };
+  const now = 200 * 86400000;
+  const telemetry = { day: 200, combos: 3, casts: 5, bestCombo: 9 };
+  grantCombatRewards(profile, 'win', 0, ['eira', 'aodh'], telemetry, now, () => 0);
+  assert.deepEqual(profile.tasks, { day: 201, prog: [1, 2, 4], claimed: [true, false, false] });
+  assert.equal(profile.bestCombo, 9);
+});
+
+test('Combate acumula combos y poderes del motor aunque los estados ya se hayan enviado', async () => {
+  let saved;
+  const games = new Games({ recordMatch: (...args) => { saved = args; } }, { authoritativeProfiles: true });
+  clearInterval(games.timer);
+  const players = [{ id: 'a', username: 'A' }, { id: 'b', username: 'B' }];
+  const cfg = name => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState('eira'), makeHeroState('aodh')] });
+  const battle = new Battle(cfg('A'), cfg('B'), 0, 1);
+  battle.state = 'play';
+  battle.events.length = 0;
+  const day = Math.floor(Date.now() / 86400000);
+  const match = { id: randomUUID(), mode: 'ranked', players, battle, field: 0,
+    countdown: 0, disconnected: new Map(), events: [], lastSnapshot: 0, finished: false,
+    saving: false, nextRetry: 0, reason: 'normal', slides: new Map(),
+    accountProgress: [0, 1].map(() => ({ day, combos: 0, casts: 0 })) };
+  games.matches.set(match.id, match);
+  battle.events.push({ t: 'combo', side: 0, size: 6 }, { t: 'combo', side: 0, size: 4 },
+    { t: 'cast', side: 1 }, { t: 'cast', side: 0 });
+  games.tick();
+  games.sendState(match);
+  battle.events.push({ t: 'combo', side: 0, size: 8 }, { t: 'cast', side: 1 });
+  battle.sides[0].board.bestCombo = 8;
+  battle.finish('draw');
+  games.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved[4], true);
+  assert.deepEqual(saved[5].sides.map(side => side.telemetry), [
+    { day, combos: 2, casts: 1, bestCombo: 8 },
+    { day, combos: 0, casts: 2, bestCombo: 0 }
+  ]);
+});
+
+test('Combate con perfiles autoritativos ignora los héroes y niveles enviados por el cliente', async () => {
+  const app = await setup({ authoritativeProfiles: true, combatDrawMs: 200, countdownMs: 20 });
+  try {
+    const clients = [], accounts = [];
+    for (const username of ['CuentaA', 'CuentaB', 'CuentaC']) {
+      const account = (await app.request('/name-login', { username })).body;
+      assert.equal(account.progressSync, true);
+      accounts.push(account);
+      const equip = await app.request('/account-profile/actions',
+        { id: randomUUID(), action: { type: 'equip_hero', team: 0, slot: 1, hero: 'guthrie' } }, account.token);
+      assert.equal(equip.status, 200);
+      const upgrade = await app.request('/account-profile/actions',
+        { id: randomUUID(), action: { type: 'upgrade_skill', hero: 'guthrie', skill: 0 } }, account.token);
+      assert.equal(upgrade.status, 200);
+      clients.push(await app.connect(account.token));
+    }
+    const created = [];
+    let done;
+    const matched = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('No se formó la pareja de Combate')), 3000);
+      done = () => { clearTimeout(timer); resolve(); };
+    });
+    clients.forEach((client, index) => client.socket.on('message', raw => {
+      const message = JSON.parse(raw.toString());
+      if (message.type === 'battle.created') {
+        created.push({ index, message });
+        if (created.length === 2) done();
+      }
+    }));
+    clients.forEach(client => client.send({ type: 'combat.join', field: 4, heroes: [
+      { id: 'aodh', lvl: 10, sk: [5, 5, 5] }, { id: 'eira', lvl: 10, sk: [5, 5, 5] }
+    ] }));
+    await matched;
+    const loser = created[0].index, winner = created[1].index, id = created[0].message.id;
+    const state = await clients[loser].wait('battle.state', value => value.id === id && value.phase === 'play');
+    assert.equal(created[0].message.field, 0);
+    for (const side of state.sides) assert.deepEqual(side.heroes, [
+      { id: 'eira', lvl: 1, sk: [0, 0, 0] }, { id: 'guthrie', lvl: 1, sk: [1, 0, 0] }
+    ]);
+    clients[loser].send({ type: 'battle.action', id, action: { type: 'forfeit' } });
+    await clients[loser].wait('battle.finished', value => value.id === id);
+    const winnerProfile = (await app.request('/account-profile', null, accounts[winner].token, 'GET')).body.profile;
+    const loserProfile = (await app.request('/account-profile', null, accounts[loser].token, 'GET')).body.profile;
+    assert.equal(winnerProfile.wins, 1);
+    assert.equal(winnerProfile.xp, 50);
+    assert.equal(winnerProfile.owned.guthrie.xp, 40);
+    assert.equal(winnerProfile.owned.aodh.xp, 0);
+    assert.equal(loserProfile.losses, 1);
+    assert.equal(loserProfile.xp, 15);
+    assert.equal((await app.request(`/matches/${id}`, null, accounts[winner].token, 'GET')).body.match.rewards.xp, 50);
+  } finally { await app.close(); }
+});
+
+test('los duelos y la sala de equipos usan selecciones del servidor cuando el perfil es autoritativo', () => {
+  const users = ['A', 'B'].map(id => ({ id, username: id }));
+  const profiles = new Map(users.map(user => [user.id, newAccountProfile(user.username)]));
+  const first = profiles.get('A'), second = profiles.get('B');
+  first.team[1] = 'garland'; first.owned.garland.lvl = 4; first.owned.garland.sk[0] = 2; first.field = 2;
+  second.team[0] = 'halia'; second.owned.halia.lvl = 3; second.owned.halia.sk[1] = 1;
+  const games = new Games({ accountProfile: user => profiles.get(user.id) }, { authoritativeProfiles: true });
+  clearInterval(games.timer);
+  const sockets = users.map(() => ({ readyState: 1, bufferedAmount: 0, send() {}, terminate() {} }));
+  users.forEach((user, i) => games.connections.set(user.id, { user, socket: sockets[i], available: true, mode: 'solo' }));
+  const forged = [{ id: 'eira', lvl: 10, sk: [5, 5, 5] }, { id: 'aodh', lvl: 10, sk: [5, 5, 5] }];
+  games.challenge(users[0], { username: 'B', team: forged, field: 4 });
+  const challenge = [...games.challenges.values()][0];
+  assert.ok(challenge);
+  games.accept(users[1], { id: challenge.id, team: forged });
+  const match = [...games.matches.values()][0];
+  assert.equal(match.field, 2);
+  assert.deepEqual(match.battle.sides[0].heroes.map(hero => [hero.def.id, hero.lvl, hero.sk]), [
+    ['eira', 1, [0, 0, 0]], ['garland', 4, [2, 0, 0]]
+  ]);
+  assert.deepEqual(match.battle.sides[1].heroes.map(hero => [hero.def.id, hero.lvl, hero.sk]), [
+    ['halia', 3, [0, 1, 0]], ['aodh', 1, [0, 0, 0]]
+  ]);
+  games.matches.clear();
+  games.enterTeamLobby(users[0], { heroes: forged, field: 4 });
+  assert.equal(games.connections.get('A').field, 2);
+  assert.deepEqual(games.connections.get('A').heroes[1], { id: 'garland', lvl: 4, sk: [2, 0, 0] });
+  games.close();
+});
+
 test('Combate empareja por WebSocket y deja inscrito al tercero', async () => {
   const app = await setup({ combatDrawMs: 200, countdownMs: 20 });
   try {
-    const clients = [];
+    const clients = [], accounts = [];
     for (const username of ['SorteoA', 'SorteoB', 'SorteoC']) {
       const account = (await app.request('/name-login', { username })).body;
+      accounts.push(account);
       clients.push(await app.connect(account.token));
     }
     const events = [];
@@ -456,6 +1072,13 @@ test('Combate empareja por WebSocket y deja inscrito al tercero', async () => {
     const created = events.filter(event => event.message.type === 'battle.created');
     assert.equal(created[0].message.id, created[1].message.id);
     assert.ok(created.every(event => event.message.mode === 'ranked'));
+    const loser = created[0].index, winner = created[1].index, id = created[0].message.id;
+    await clients[loser].wait('battle.state', state => state.id === id && state.phase === 'play');
+    clients[loser].send({ type: 'battle.action', id, action: { type: 'forfeit' } });
+    await clients[loser].wait('battle.finished', message => message.id === id);
+    assert.equal((await app.request('/me', null, accounts[loser].token, 'GET')).body.user.losses, 1);
+    assert.equal((await app.request('/me', null, accounts[winner].token, 'GET')).body.user.wins, 1);
+    assert.equal((await app.request(`/matches/${id}`, null, accounts[loser].token, 'GET')).body.match.mode, 'ranked');
     const remaining = [0, 1, 2].find(i => !created.some(event => event.index === i));
     clients[remaining].send({ type: 'combat.leave' });
     await clients[remaining].wait('combat.left');
@@ -504,6 +1127,150 @@ test('health responde a GET y HEAD para monitores de disponibilidad', async () =
     assert.ok(head.headers.get('access-control-allow-methods').split(', ').includes('HEAD'));
     const missing = await fetch(app.base + '/missing', { method: 'HEAD' });
     assert.equal(missing.status, 404);
+  } finally { await app.close(); }
+});
+
+test('el acceso preparado con clave devuelve capacidades y reconoce el dispositivo principal', async () => {
+  const app = await setup({ authoritativeProfiles: true, accountDetailsEnabled: true });
+  try {
+    const first = 'a'.repeat(64), second = 'b'.repeat(64);
+    assert.equal((await app.request('/register', { username: 'Clave', password: 'secreta', device: 'inválido' })).status, 400);
+    const registered = await app.request('/register', { username: 'Clave', password: 'secreta', device: first });
+    assert.equal(registered.status, 201);
+    assert.equal(registered.body.primaryDevice, true);
+    assert.equal(registered.body.progressSync, true);
+    assert.equal(registered.body.accountDetailsSync, true);
+    assert.equal(registered.body.photoSync, true);
+    assert.equal(registered.body.settingsSync, true);
+    assert.equal(registered.body.teamSync, true);
+    const profile = await app.request('/account-profile', null, registered.body.token, 'GET');
+    assert.equal(profile.status, 200);
+    assert.equal((await app.request('/login', { username: 'Clave', password: 'incorrecta', device: second })).status, 401);
+    const login = await app.request('/login', { username: 'Clave', password: 'secreta', device: second });
+    assert.equal(login.status, 200);
+    assert.equal(login.body.user.id, registered.body.user.id);
+    assert.equal(login.body.primaryDevice, false);
+    assert.equal(login.body.accountDetailsSync, true);
+    assert.equal(login.body.progressSync, true);
+    assert.equal((await app.request('/login', { username: 'Clave', password: 'secreta', device: first })).body.primaryDevice, true);
+    assert.equal((await app.request('/login', { username: 'Clave', password: 'secreta', device: 'inválido' })).status, 400);
+    const byName = await app.request('/name-login', { username: 'Clave', device: first });
+    assert.equal(byName.body.accountDetailsSync, undefined);
+    await app.request('/register', { username: 'SinDispositivo', password: 'secreta' });
+    assert.equal((await app.request('/login', { username: 'SinDispositivo', password: 'incorrecta', device: second })).status, 401);
+    assert.equal((await app.request('/login', { username: 'SinDispositivo', password: 'secreta', device: first })).body.primaryDevice, true);
+  } finally { await app.close(); }
+});
+
+test('el registro y recuperación futuros permanecen desactivados en el servidor normal', async () => {
+  const app = await setup();
+  try {
+    for (const path of ['/secure/register', '/secure/login', '/recovery/request', '/recovery/verify', '/recovery/reset']) {
+      assert.equal((await app.request(path, {})).status, 403);
+    }
+    assert.equal((await app.request('/name-login', { username: 'Prueba' })).status, 200);
+  } finally { await app.close(); }
+});
+
+test('el registro y recuperación futuros validan datos y revocan sesiones', async () => {
+  const messages = [];
+  const app = await setup({
+    authoritativeProfiles: true,
+    secureAccounts: { secret: 'x'.repeat(32), sendRecoveryCode: async message => messages.push(message) },
+  });
+  try {
+    const body = { firstName: 'Ana', lastName: 'Pérez', username: 'Ana', email: 'Ana@example.invalid',
+      country: 'VE', phone: '02122254654', password: 'Dddddsdsd1&', device: 'a'.repeat(64) };
+    for (const changes of [
+      { firstName: '' }, { lastName: '' }, { email: 'invalido' }, { country: 'ZZ' }, { phone: '12x34' },
+      { password: 'Dddddsds1' }, { password: 'dddddddd1&' }, { password: 'DDDDDDDD1&' },
+      { password: 'Ddddddddd&' }, { password: 'Dddddddd11' }, { password: 'Dddddddd1Ñ' }, { password: 'Dd1&' },
+    ]) assert.equal((await app.request('/secure/register', { ...body, ...changes })).status, 400);
+    const registered = await app.request('/secure/register', body);
+    assert.equal(registered.status, 201);
+    assert.equal((await app.request('/secure/register', { ...body, username: 'Acentos',
+      email: 'acentos@example.invalid', password: 'ÁrbolVerde1&' })).status, 201);
+    assert.equal(registered.body.primaryDevice, true);
+    const account = registered.body.user;
+    assert.deepEqual({ ...app.db.accountDetails(account.id) }, { email: 'Ana@example.invalid', phone: '+58 02122254654' });
+    assert.equal((await app.request('/secure/register', { ...body, username: 'Otra', email: 'ana@EXAMPLE.INVALID' })).status, 409);
+    assert.equal((await app.request('/name-login', { username: 'Ana' })).status, 403);
+    assert.equal((await app.request('/login', { username: 'Ana', password: body.password })).status, 403);
+    const nameSession = await app.db.createSession(account);
+    assert.equal((await app.request('/me', null, nameSession.token, 'GET')).status, 401);
+    const socket = new WebSocket(app.base.replace('http:', 'ws:') + '/ws');
+    await once(socket, 'open');
+    socket.send(JSON.stringify({ type: 'auth', token: nameSession.token, profileProtocol: 1 }));
+    assert.equal((await once(socket, 'close'))[0], 4003);
+    const login = await app.request('/secure/login', { username: 'ANA', password: body.password });
+    assert.equal(login.status, 200);
+    const unknown = await app.request('/recovery/request', { email: 'otra@example.invalid' });
+    const request = await app.request('/recovery/request', { email: 'ANA@example.invalid' });
+    assert.deepEqual(request.body, unknown.body);
+    assert.equal(messages.length, 1);
+    const code = messages[0].code;
+    assert.match(code, /^(?=.*[A-Z])(?=.*[0-9])[A-Z0-9]{8}$/);
+    assert.notEqual(app.db.db.prepare('SELECT code_hash FROM recovery_codes WHERE user_id = ?').get(account.id).code_hash, code);
+    assert.equal((await app.request('/recovery/verify', { email: body.email, code: '00000000' })).status, 400);
+    const verified = await app.request('/recovery/verify', { email: body.email, code });
+    assert.equal(verified.status, 200);
+    assert.equal((await app.request('/recovery/verify', { email: body.email, code })).status, 400);
+    assert.equal((await app.request('/recovery/reset', { resetToken: verified.body.resetToken, password: 'debil' })).status, 400);
+    assert.equal((await app.request('/recovery/reset', { resetToken: verified.body.resetToken, password: 'NuevaClave1&' })).status, 200);
+    assert.equal((await app.request('/recovery/reset', { resetToken: verified.body.resetToken, password: 'NuevaClave1&' })).status, 400);
+    assert.equal((await app.request('/me', null, login.body.token, 'GET')).status, 401);
+    assert.equal((await app.request('/secure/login', { username: 'Ana', password: body.password })).status, 401);
+    assert.equal((await app.request('/secure/login', { username: 'Ana', password: 'NuevaClave1&' })).status, 200);
+  } finally { await app.close(); }
+});
+
+test('la recuperación futura limita intentos y vence códigos y autorizaciones', async () => {
+  const messages = [];
+  const app = await setup({
+    accountDetailsEnabled: true,
+    secureAccounts: { secret: 'x'.repeat(32), sendRecoveryCode: async message => messages.push(message) },
+  });
+  try {
+    const body = { firstName: 'Ana', lastName: 'Pérez', username: 'Ana', email: 'ana@example.invalid',
+      country: 'VE', phone: '02122254654', password: 'ClaveInicial1&' };
+    const account = (await app.request('/secure/register', body)).body;
+    await app.request('/recovery/request', { email: body.email });
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await app.request('/recovery/verify', { email: body.email, code: '00000000' })).status, 400);
+    }
+    assert.equal((await app.request('/recovery/verify', { email: body.email, code: messages[0].code })).status, 400);
+    await app.request('/recovery/request', { email: body.email });
+    assert.equal(messages.length, 1);
+    const allowAnother = () => app.db.db.prepare('UPDATE recovery_codes SET requested_at = 0 WHERE user_id = ?').run(account.user.id);
+    allowAnother();
+    await app.request('/recovery/request', { email: body.email });
+    app.db.db.prepare('UPDATE recovery_codes SET expires_at = 0 WHERE user_id = ?').run(account.user.id);
+    assert.equal((await app.request('/recovery/verify', { email: body.email, code: messages[1].code })).status, 400);
+    allowAnother();
+    await app.request('/recovery/request', { email: body.email });
+    const verified = await app.request('/recovery/verify', { email: body.email, code: messages[2].code });
+    assert.equal(verified.status, 200);
+    app.db.db.prepare('UPDATE recovery_tokens SET expires_at = 0 WHERE user_id = ?').run(account.user.id);
+    assert.equal((await app.request('/recovery/reset', { resetToken: verified.body.resetToken, password: 'NuevaClave1&' })).status, 400);
+    await app.request('/recovery/request', { email: body.email });
+    const next = await app.request('/recovery/verify', { email: body.email, code: messages[3].code });
+    assert.equal(next.status, 200);
+    assert.equal((await app.request('/account-password',
+      { currentPassword: body.password, newPassword: 'OtraClave1&' }, account.token)).status, 200);
+    assert.equal((await app.request('/recovery/reset', { resetToken: next.body.resetToken, password: 'NuevaClave1&' })).status, 400);
+  } finally { await app.close(); }
+});
+
+test('si falla el emisor simulado se informa y se invalida el código', async () => {
+  let code = '';
+  const app = await setup({
+    secureAccounts: { secret: 'x'.repeat(32), sendRecoveryCode: async message => { code = message.code; throw new Error('fallo simulado'); } },
+  });
+  try {
+    await app.request('/secure/register', { firstName: 'Ana', lastName: 'Pérez', username: 'Ana', email: 'ana@example.invalid',
+      country: 'VE', phone: '02122254654', password: 'ClaveInicial1&' });
+    assert.equal((await app.request('/recovery/request', { email: 'ana@example.invalid' })).status, 503);
+    assert.equal((await app.request('/recovery/verify', { email: 'ana@example.invalid', code })).status, 400);
   } finally { await app.close(); }
 });
 
@@ -611,9 +1378,10 @@ test('reto real, cuenta de diez segundos, reconexión y resultado persistido', {
     const finished = await alice.wait('battle.finished');
     assert.equal(finished.result, 'lose');
     assert.equal(finished.reason, 'forfeit');
-    assert.equal((await app.request('/me', null, a.token, 'GET')).body.user.losses, 1);
-    assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.wins, 1);
+    assert.equal((await app.request('/me', null, a.token, 'GET')).body.user.losses, 0);
+    assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.wins, 0);
     const saved = await app.request(`/matches/${created.id}`, null, b.token, 'GET');
+    assert.equal(saved.body.match.mode, 'solo');
     assert.equal(saved.body.match.side, 1);
     assert.equal(saved.body.match.result, 'lose');
     alice.send({ type: 'players.list' });
@@ -661,7 +1429,7 @@ test('desconexión prolongada termina el duelo y asigna la victoria al rival', a
     const end = await first.wait('battle.finished');
     assert.equal(end.reason, 'disconnect');
     assert.equal(end.result, 'win');
-    assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.losses, 1);
+    assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.losses, 0);
   } finally { await app.close(); }
 });
 
@@ -670,8 +1438,8 @@ test('resultado duplicado no incrementa estadísticas dos veces', async () => {
   try {
     const a = (await app.request('/register', { username: 'JugadorA', password: 'clave-segura' })).body;
     const b = (await app.request('/register', { username: 'JugadorB', password: 'clave-segura' })).body;
-    await app.db.recordMatch('duelo-1', [a.user, b.user], 'win', 'normal');
-    await app.db.recordMatch('duelo-1', [a.user, b.user], 'win', 'normal');
+    await app.db.recordMatch('duelo-1', [a.user, b.user], 'win', 'normal', true);
+    await app.db.recordMatch('duelo-1', [a.user, b.user], 'win', 'normal', true);
     assert.equal((await app.request('/me', null, a.token, 'GET')).body.user.wins, 1);
     assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.losses, 1);
   } finally { await app.close(); }
@@ -679,21 +1447,21 @@ test('resultado duplicado no incrementa estadísticas dos veces', async () => {
 
 test('el archivo SQLite conserva cuentas, sesiones y resultados al volver a abrirlo', async () => {
   const file = join(tmpdir(), `alondra-test-${randomUUID()}.sqlite`);
-  let db = new Database(file);
+  let db = new Database(file, testDatabaseKey);
   try {
     db.init();
     const first = await db.register('Persistente1', 'clave-segura');
     const second = await db.register('Persistente2', 'clave-segura');
     const byName = await db.loginByName('SoloNombre');
     const session = db.createSession(first);
-    db.recordMatch('duelo-persistente', [first, second], 'win', 'normal');
+    db.recordMatch('duelo-persistente', [first, second], 'win', 'normal', true);
     db.close();
-    db = new Database(file);
+    db = new Database(file, testDatabaseKey);
     db.init();
     assert.equal((await db.login('persistente1', 'clave-segura')).id, first.id);
     assert.equal((await db.loginByName('solonombre')).id, byName.id);
     assert.equal(db.session(session.token).wins, 1);
-    db.recordMatch('duelo-persistente', [first, second], 'win', 'normal');
+    db.recordMatch('duelo-persistente', [first, second], 'win', 'normal', true);
     assert.equal(db.session(session.token).wins, 1);
   } finally {
     db.close();
@@ -711,17 +1479,18 @@ test('si ambos jugadores se desconectan se registra empate al vencer el plazo', 
     first.send({ type: 'challenge.send', username: 'JugadorD', team, field: 0 });
     const invite = await second.wait('challenge.received');
     second.send({ type: 'challenge.accept', id: invite.id, team });
-    await first.wait('battle.created');
+    const created = await first.wait('battle.created');
     first.socket.terminate();
     second.socket.terminate();
     const deadline = Date.now() + 3000;
-    let stats;
+    let saved;
     do {
       await new Promise(resolve => setTimeout(resolve, 50));
-      stats = (await app.request('/me', null, a.token, 'GET')).body.user;
-    } while (stats.draws === 0 && Date.now() < deadline);
-    assert.equal(stats.draws, 1);
-    assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.draws, 1);
+      saved = await app.request(`/matches/${created.id}`, null, a.token, 'GET');
+    } while (saved.status === 404 && Date.now() < deadline);
+    assert.equal(saved.body.match.result, 'draw');
+    assert.equal((await app.request('/me', null, a.token, 'GET')).body.user.draws, 0);
+    assert.equal((await app.request('/me', null, b.token, 'GET')).body.user.draws, 0);
   } finally { await app.close(); }
 });
 
@@ -798,8 +1567,8 @@ test('dos equipos se forman, se retan y recuperan el resultado de una desconexi�
     const result = await app.request('/matches/' + created[0].id, null, accounts[1].token, 'GET');
     assert.equal(result.body.match.result, 'lose');
     assert.equal(result.body.match.side, 0);
-    assert.equal((await app.request('/me', null, accounts[1].token, 'GET')).body.user.losses, 1);
-    assert.equal((await app.request('/me', null, accounts[2].token, 'GET')).body.user.wins, 1);
+    assert.equal((await app.request('/me', null, accounts[1].token, 'GET')).body.user.losses, 0);
+    assert.equal((await app.request('/me', null, accounts[2].token, 'GET')).body.user.wins, 0);
   } finally { await app.close(); }
 });
 
@@ -881,5 +1650,48 @@ test('clanes y chat: crear, unirse, chat general y de clan, salir y lobby.leave'
     await first.wait('clan.info');
     third.send({ type: 'players.list' });
     await third.wait('players.list', m => m.players.some(p => p.username === 'ClanA' && p.busy));
+  } finally { await app.close(); }
+});
+
+test('amigos y privados: solicitud, aceptar, mensajes, presencia y eliminar', async () => {
+  const app = await setup();
+  try {
+    const a = (await app.request('/name-login', { username: 'AmigoA' })).body;
+    const b = (await app.request('/name-login', { username: 'AmigoB' })).body;
+    const first = await app.connect(a.token);
+    const second = await app.connect(b.token);
+    first.send({ type: 'friend.request', username: 'AmigoA' });
+    assert.match((await first.wait('social.error')).message, /ti mismo/);
+    first.send({ type: 'friend.request', username: 'NoExiste' });
+    assert.match((await first.wait('social.error')).message, /No existe/);
+    first.send({ type: 'dm.send', id: b.user.id, text: 'hola' });
+    assert.match((await first.wait('social.error')).message, /amigos/);
+    first.send({ type: 'friend.request', username: 'amigob' });
+    assert.match((await first.wait('friend.notice')).message, /enviada a AmigoB/);
+    const invite = await second.wait('friend.notice');
+    assert.equal(invite.invite, true);
+    assert.match(invite.message, /AmigoA te invitó/);
+    assert.deepEqual((await first.wait('friend.list', m => m.outgoing.length)).outgoing, [{ id: b.user.id, username: 'AmigoB' }]);
+    assert.deepEqual((await second.wait('friend.list', m => m.incoming.length)).incoming, [{ id: a.user.id, username: 'AmigoA' }]);
+    second.send({ type: 'friend.accept', id: a.user.id });
+    assert.match((await first.wait('friend.notice')).message, /AmigoB aceptó/);
+    assert.deepEqual((await second.wait('friend.list', m => m.friends.length)).friends, [{ id: a.user.id, username: 'AmigoA', online: true }]);
+    await first.wait('friend.list', m => m.friends.length === 1 && !m.outgoing.length);
+
+    first.send({ type: 'dm.send', id: b.user.id, text: '  hola   amigo ' });
+    const received = await second.wait('dm.message');
+    assert.equal(received.id, a.user.id);
+    assert.equal(received.message.text, 'hola amigo');
+    assert.equal((await first.wait('dm.message')).id, b.user.id);
+    second.send({ type: 'dm.send', id: a.user.id, text: 'qué tal' });
+    await first.wait('dm.message', m => m.message.text === 'qué tal');
+    first.send({ type: 'dm.history', id: b.user.id });
+    assert.deepEqual((await first.wait('dm.history')).messages.map(m => [m.username, m.text]), [['AmigoA', 'hola amigo'], ['AmigoB', 'qué tal']]);
+
+    second.socket.terminate();
+    await first.wait('friend.list', m => m.friends[0]?.online === false);
+    first.send({ type: 'friend.remove', id: b.user.id });
+    await first.wait('friend.list', m => !m.friends.length);
+    assert.equal(app.db.chatHistory(`dm:${[a.user.id, b.user.id].sort().join(':')}`).length, 0);
   } finally { await app.close(); }
 });

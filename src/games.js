@@ -37,6 +37,7 @@ export class Games {
     this.countdownMs = options.countdownMs ?? 10000;
     this.graceMs = options.graceMs ?? 30000;
     this.challengeMs = options.challengeMs ?? 60000;
+    this.authoritativeProfiles = options.authoritativeProfiles === true;
     this.lastTick = performance.now();
     this.social = new Social(this);
     this.timer = setInterval(() => this.tick(), 50);
@@ -168,8 +169,19 @@ export class Games {
     this.to(user, { type: 'players.list', players });
   }
 
+  battleSelection(user, heroes, field) {
+    if (!this.authoritativeProfiles) return { heroes, field, level: 1 };
+    const profile = this.db.accountProfile(user);
+    return {
+      heroes: profile.team.map(id => id !== null && Object.hasOwn(profile.owned, id) ?
+        { id, lvl: profile.owned[id].lvl, sk: [...profile.owned[id].sk] } : null),
+      field: profile.field, level: profile.lvl
+    };
+  }
+
   enterTeamLobby(user, message) {
-    if (!validTeam(message.heroes) || !Number.isInteger(message.field) || message.field < 0 || message.field >= FIELDS.length) {
+    const selection = this.battleSelection(user, message.heroes, message.field);
+    if (!validTeam(selection.heroes) || !Number.isInteger(selection.field) || selection.field < 0 || selection.field >= FIELDS.length) {
       return this.error(user, 'Equipo de héroes o campo inválido');
     }
     if (this.findMatch(user.id) || this.findChallenge(user.id)) return this.error(user, 'Ya estás en un duelo o reto');
@@ -177,8 +189,8 @@ export class Games {
     this.leaveRematch(user);
     const connection = this.connections.get(user.id);
     connection.mode = 'team'; connection.available = true;
-    connection.heroes = message.heroes.map(hero => ({ id: hero.id, lvl: hero.lvl, sk: [...hero.sk] }));
-    connection.field = message.field;
+    connection.heroes = selection.heroes.map(hero => ({ id: hero.id, lvl: hero.lvl, sk: [...hero.sk] }));
+    connection.field = selection.field; connection.level = selection.level;
     this.broadcastTeamLobby();
   }
 
@@ -297,7 +309,7 @@ export class Games {
     const [a, b] = challenge.teams.map(team => randomInt(2) ? [...team.members].reverse() : [...team.members]);
     const players = [a[0], b[0], a[1], b[1]];
     const config = player => ({
-      name: player.username, level: 1, clan: this.social.clanName(player.id),
+      name: player.username, level: this.connections.get(player.id).level, clan: this.social.clanName(player.id),
       heroes: this.connections.get(player.id).heroes.map(hero => makeHeroState(hero.id, hero.lvl, [...hero.sk]))
     });
     const field = this.connections.get(challenge.teams[0].members[0].id).field;
@@ -323,8 +335,9 @@ export class Games {
   }
 
   challenge(user, message) {
-    if (typeof message.username !== 'string' || !validTeam(message.team) ||
-        !Number.isInteger(message.field) || message.field < 0 || message.field >= FIELDS.length) {
+    const selection = this.battleSelection(user, message.team, message.field);
+    if (typeof message.username !== 'string' || !validTeam(selection.heroes) ||
+        !Number.isInteger(selection.field) || selection.field < 0 || selection.field >= FIELDS.length) {
       return this.error(user, 'Reto inválido: comprueba usuario, equipo y campo');
     }
     const target = [...this.connections.values()].find(c => c.user.username.toLowerCase() === message.username.toLowerCase())?.user;
@@ -333,8 +346,8 @@ export class Games {
         this.connections.get(user.id)?.mode !== 'solo') return this.error(user, 'El jugador no está conectado o no está disponible');
     if (this.busy(user.id) || this.busy(target.id)) return this.error(user, 'Uno de los jugadores ya está ocupado');
     const challenge = {
-      id: randomUUID(), players: [user, target], team: message.team.map(h => ({ id: h.id, lvl: h.lvl, sk: [...h.sk] })),
-      field: message.field, expires: performance.now() + this.challengeMs
+      id: randomUUID(), players: [user, target], team: selection.heroes.map(h => ({ id: h.id, lvl: h.lvl, sk: [...h.sk] })),
+      field: selection.field, level: selection.level, expires: performance.now() + this.challengeMs
     };
     this.challenges.set(challenge.id, challenge);
     this.to(user, { type: 'challenge.sent', id: challenge.id, username: target.username, expiresInMs: this.challengeMs });
@@ -345,13 +358,14 @@ export class Games {
     const challenge = this.challenges.get(message.id);
     if (!challenge || challenge.players[1].id !== user.id) return this.error(user, 'Reto no disponible');
     if (performance.now() >= challenge.expires) return this.cancelChallenge(challenge, 'Reto vencido');
-    if (!validTeam(message.team)) return this.error(user, 'Equipo inválido');
+    const selection = this.battleSelection(user, message.team, challenge.field);
+    if (!validTeam(selection.heroes)) return this.error(user, 'Equipo inválido');
     this.challenges.delete(challenge.id);
-    const config = (player, team) => ({
-      name: player.username, level: 1, clan: this.social.clanName(player.id),
+    const config = (player, team, level) => ({
+      name: player.username, level, clan: this.social.clanName(player.id),
       heroes: team.map(h => makeHeroState(h.id, h.lvl, [...h.sk]))
     });
-    const battle = new Battle(config(challenge.players[0], challenge.team), config(user, message.team),
+    const battle = new Battle(config(challenge.players[0], challenge.team, challenge.level), config(user, selection.heroes, selection.level),
       challenge.field, randomInt(1, 0x100000000));
     const match = {
       id: randomUUID(), players: challenge.players, battle, field: challenge.field,
@@ -393,7 +407,8 @@ export class Games {
 
   joinCombat(user, message) {
     if (this.combatDrawAt !== null && performance.now() >= this.combatDrawAt) this.drawCombat();
-    if (!validTeam(message.heroes) || !Number.isInteger(message.field) || message.field < 0 || message.field >= FIELDS.length) {
+    const { heroes, field, level } = this.battleSelection(user, message.heroes, message.field);
+    if (!validTeam(heroes) || !Number.isInteger(field) || field < 0 || field >= FIELDS.length) {
       return this.error(user, 'Equipo de héroes o campo inválido');
     }
     if (this.combatQueue.has(user.id)) {
@@ -405,8 +420,8 @@ export class Games {
     this.leaveRematch(user);
     const connection = this.connections.get(user.id);
     connection.mode = 'combat'; connection.available = false;
-    this.combatQueue.set(user.id, { user, field: message.field,
-      heroes: message.heroes.map(hero => ({ id: hero.id, lvl: hero.lvl, sk: [...hero.sk] })) });
+    this.combatQueue.set(user.id, { user, field, level,
+      heroes: heroes.map(hero => ({ id: hero.id, lvl: hero.lvl, sk: [...hero.sk] })) });
     this.updateCombatQueue();
   }
 
@@ -431,12 +446,15 @@ export class Games {
     for (let i = 0; i + 1 < entries.length; i += 2) {
       const [a, b] = [entries[i], entries[i + 1]];
       this.combatQueue.delete(a.user.id); this.combatQueue.delete(b.user.id);
-      const cfg = entry => ({ name: entry.user.username, level: 1, clan: this.social.clanName(entry.user.id),
+      const cfg = entry => ({ name: entry.user.username, level: entry.level, clan: this.social.clanName(entry.user.id),
         heroes: entry.heroes.map(hero => makeHeroState(hero.id, hero.lvl, [...hero.sk])) });
       const battle = new Battle(cfg(a), cfg(b), a.field, randomInt(1, 0x100000000));
       const match = { id: randomUUID(), mode: 'ranked', players: [a.user, b.user], battle, field: a.field,
         countdown: this.countdownMs, disconnected: new Map(), events: [], lastSnapshot: 0,
-        finished: false, saving: false, nextRetry: 0, reason: 'normal', slides: new Map() };
+        finished: false, saving: false, nextRetry: 0, reason: 'normal', slides: new Map(),
+        ...(this.authoritativeProfiles ? { accountProgress: [0, 1].map(() => ({
+          day: Math.floor(Date.now() / 86400000), combos: 0, casts: 0
+        })) } : {}) };
       this.matches.set(match.id, match);
       for (let side = 0; side < 2; side++) this.to(match.players[side], {
         type: 'battle.created', id: match.id, side, countdownMs: this.countdownMs, field: match.field, mode: 'ranked'
@@ -639,9 +657,21 @@ export class Games {
         match.countdown = Math.max(0, match.countdown - dt * 1000);
         if (match.countdown === 0) match.battle.state = 'play';
       } else match.battle.update(dt);
-      match.events.push(...match.battle.events.splice(0));
+      const events = match.battle.events.splice(0);
+      if (match.accountProgress) {
+        const day = Math.floor(Date.now() / 86400000);
+        for (const event of events) {
+          const progress = match.accountProgress[event.side];
+          if (!progress || (event.t !== 'combo' && event.t !== 'cast')) continue;
+          if (progress.day !== day) { progress.day = day; progress.combos = 0; progress.casts = 0; }
+          if (event.t === 'combo' && event.size >= 6) progress.combos++;
+          if (event.t === 'cast') progress.casts++;
+        }
+      }
+      match.events.push(...events);
       if (match.battle.state === 'over') {
         match.finished = true;
+        if (match.accountProgress) match.finishedAt = Date.now();
         this.sendState(match);
         this.saveResult(match, now);
       } else if (now - match.lastSnapshot >= 95) {
@@ -655,7 +685,16 @@ export class Games {
     match.saving = true;
     try {
       if (match.mode === 'team') await this.db.recordTeamMatch(match.id, match.players, match.battle.result, match.reason);
-      else await this.db.recordMatch(match.id, match.players, match.battle.result, match.reason);
+      else {
+        const progress = match.accountProgress ? {
+          field: match.field, finishedAt: match.finishedAt,
+          sides: match.battle.sides.map((side, i) => ({
+            heroIds: side.heroes.map(hero => hero.def.id),
+            telemetry: { ...match.accountProgress[i], bestCombo: side.board.bestCombo }
+          }))
+        } : null;
+        await this.db.recordMatch(match.id, match.players, match.battle.result, match.reason, match.mode === 'ranked', progress);
+      }
       for (const player of match.players) {
         const connection = this.connections.get(player.id);
         if (connection) { connection.available = false; connection.lastMatch = match.mode === 'ranked' ? null : match.id; }
@@ -679,6 +718,8 @@ export class Games {
 
   close() {
     clearInterval(this.timer);
-    for (const { socket } of this.connections.values()) socket.terminate();
+    const connections = [...this.connections.values()];
+    this.connections.clear();
+    for (const { socket } of connections) socket.terminate();
   }
 }

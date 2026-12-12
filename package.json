@@ -12,6 +12,8 @@
     "test": "npm run build && node --test"
   },
   "dependencies": {
+    "better-sqlite3-multiple-ciphers": "13.2.0",
+    "libphonenumber-js": "1.13.18",
     "ws": "8.23.1"
   },
   "devDependencies": {

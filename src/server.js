@@ -1,10 +1,15 @@
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
 import { Games } from './games.js';
+import { SecureAccounts, strongPassword } from './secure-accounts.js';
 
 const USERNAME = /^[A-Za-z0-9_]{1,20}$/;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const DEVICE = /^[a-f0-9]{64}$/;
+const ACTION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const MAX_BODY = 16384;
+const MAX_PHOTO_BYTES = 131072;
+const MAX_PHOTO_BODY = 196608;
 
 function reply(res, status, data) {
   res.writeHead(status, {
@@ -17,16 +22,16 @@ function reply(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function readBody(req) {
+function readBody(req, maxSize = MAX_BODY) {
   return new Promise((resolve, reject) => {
     const parts = [];
     let length = 0;
     req.on('data', chunk => {
       length += chunk.length;
-      if (length <= MAX_BODY) parts.push(chunk);
+      if (length <= maxSize) parts.push(chunk);
     });
     req.on('end', () => {
-      if (length > MAX_BODY) return reject(Object.assign(new Error('Solicitud demasiado grande'), { status: 413 }));
+      if (length > maxSize) return reject(Object.assign(new Error('Solicitud demasiado grande'), { status: 413 }));
       try {
         const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
@@ -39,10 +44,52 @@ function readBody(req) {
   });
 }
 
+function validPhoto(photo) {
+  if (typeof photo !== 'string' || !photo.startsWith('data:image/jpeg;base64,')) return false;
+  const encoded = photo.slice('data:image/jpeg;base64,'.length);
+  if (!encoded || encoded.length > Math.ceil(MAX_PHOTO_BYTES / 3) * 4 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return false;
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length > MAX_PHOTO_BYTES || bytes.length < 16 || bytes.toString('base64') !== encoded ||
+      bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) return false;
+  let at = 2, frame = false;
+  while (at < bytes.length - 2) {
+    if (bytes[at++] !== 0xff) return false;
+    while (bytes[at] === 0xff) at++;
+    const marker = bytes[at++];
+    if (at + 2 > bytes.length) return false;
+    const length = bytes.readUInt16BE(at);
+    if (length < 2 || at + length > bytes.length - 2) return false;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (length < 8 || bytes.readUInt16BE(at + 3) !== 256 || bytes.readUInt16BE(at + 5) !== 256) return false;
+      frame = true;
+    }
+    if (marker === 0xda) return frame;
+    if (marker === 0x00 || marker === 0xd8 || marker === 0xd9 || marker >= 0xd0 && marker <= 0xd7) return false;
+    at += length;
+  }
+  return false;
+}
+
 function credentials(body) {
   return typeof body.username === 'string' && USERNAME.test(body.username) &&
     typeof body.password === 'string' && body.password.length >= 1 && body.password.length <= 128 &&
     Buffer.byteLength(body.password, 'utf8') <= 512;
+}
+
+function validPassword(value) {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 128 &&
+    Buffer.byteLength(value, 'utf8') <= 512;
+}
+
+function validEmail(value) {
+  return typeof value === 'string' && value.length <= 254 &&
+    (value === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value));
+}
+
+function validPhone(value) {
+  return typeof value === 'string' && value.length <= 32 &&
+    (value === '' || (/^\+?[0-9 ()-]+$/.test(value) && /[0-9]/.test(value)));
 }
 
 function tokenFrom(req) {
@@ -52,6 +99,7 @@ function tokenFrom(req) {
 
 export function createServer(db, options = {}) {
   const games = new Games(db, options);
+  const secure = options.secureAccounts ? new SecureAccounts(db, options.secureAccounts) : null;
   const attempts = new Map();
   const cleanup = setInterval(() => {
     const now = Date.now();
@@ -69,50 +117,178 @@ export function createServer(db, options = {}) {
     return ++entry.count <= 60;
   }
 
+  function loginResponse(user, session, device, passwordAuthenticated) {
+    return {
+      user: games.publicUser(db.session(session.token)), ...session,
+      photoSync: true, settingsSync: true, teamSync: true,
+      ...(passwordAuthenticated && options.accountDetailsEnabled === true ? { accountDetailsSync: true } : {}),
+      ...(games.authoritativeProfiles ? { progressSync: true } : {}),
+      ...(device !== undefined ? { primaryDevice: db.isPrimaryDevice(user.id, device) } : {}),
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const path = new URL(req.url, 'http://localhost').pathname;
       if (req.method === 'OPTIONS') return reply(res, 204, {});
       if ((req.method === 'GET' || req.method === 'HEAD') && path === '/health') return reply(res, 200, { ok: true });
-      if (req.method === 'POST' && (path === '/register' || path === '/login' || path === '/name-login')) {
+      if (games.authoritativeProfiles && path !== '/logout' &&
+          !/^application\/json\s*;\s*alondra-profile=1\s*$/i.test(req.headers['content-type'] ?? '')) {
+        return reply(res, 426, { error: 'Actualiza Alondra para sincronizar tu cuenta.' });
+      }
+      if (req.method === 'POST' && ['/secure/register', '/secure/login', '/recovery/request',
+        '/recovery/verify', '/recovery/reset'].includes(path)) {
+        if (!secure) return reply(res, 403, { error: 'El registro y la recuperación están desactivados' });
         if (!rateAllowed(req)) return reply(res, 429, { error: 'Demasiados intentos; inténtalo más tarde' });
         const body = await readBody(req);
+        if (path === '/recovery/request') {
+          try {
+            await secure.requestRecovery(body.email);
+          } catch (error) {
+            if (error.status) throw error;
+            console.error('No se pudo enviar el código de recuperación.');
+            return reply(res, 503, { error: 'No se pudo enviar el código; inténtalo más tarde' });
+          }
+          return reply(res, 200, { ok: true, message: 'Si existe una cuenta, recibirás un código.' });
+        }
+        if (path === '/recovery/verify') {
+          const resetToken = secure.verifyCode(body.email, body.code);
+          return resetToken ? reply(res, 200, { resetToken }) : reply(res, 400, { error: 'Código inválido o vencido' });
+        }
+        if (path === '/recovery/reset') {
+          const userId = await secure.resetPassword(body.resetToken, body.password);
+          if (!userId) return reply(res, 400, { error: 'Solicitud vencida o clave inválida' });
+          const active = games.connections.get(userId);
+          if (active) active.socket.close(4003, 'Sesión cerrada');
+          return reply(res, 200, { ok: true });
+        }
+        if (body.device !== undefined && (typeof body.device !== 'string' || !DEVICE.test(body.device))) {
+          return reply(res, 400, { error: 'Dispositivo inválido' });
+        }
+        if (path === '/secure/register') {
+          const user = await secure.register(body);
+          if (!user) return reply(res, 409, { error: 'No se pudo crear la cuenta con esos datos' });
+          const session = await db.createSession(user, true);
+          return reply(res, 201, loginResponse(user, session, body.device, true));
+        }
+        if (!credentials(body)) return reply(res, 400, { error: 'Usuario o clave inválidos' });
+        const user = await db.login(body.username, body.password);
+        if (!user || !secure.isRegistered(user.id)) return reply(res, 401, { error: 'Usuario o contraseña incorrectos' });
+        const session = await db.createSession(user, true);
+        if (body.device !== undefined) db.claimPrimaryDevice(user.id, body.device);
+        return reply(res, 200, loginResponse(user, session, body.device, true));
+      }
+      if (req.method === 'POST' && (path === '/register' || path === '/login' || path === '/name-login')) {
+        if (secure) return reply(res, 403, { error: 'Utiliza el acceso con clave' });
+        if (!rateAllowed(req)) return reply(res, 429, { error: 'Demasiados intentos; inténtalo más tarde' });
+        const body = await readBody(req);
+        if (body.device !== undefined && (typeof body.device !== 'string' || !DEVICE.test(body.device))) {
+          return reply(res, 400, { error: 'Dispositivo inválido' });
+        }
         if (path === '/name-login') {
           if (typeof body.username !== 'string' || !USERNAME.test(body.username)) {
             return reply(res, 400, { error: 'Usuario: 1 a 20 letras, números o guion bajo' });
           }
-          const user = await db.loginByName(body.username);
+          const user = await db.loginByName(body.username, body.device ?? null);
           const session = await db.createSession(user);
-          return reply(res, 200, { user, ...session });
+          return reply(res, 200, loginResponse(user, session, body.device, false));
         }
         if (!credentials(body)) return reply(res, 400, { error: 'Usuario: 1 a 20 letras, números o guion bajo; contraseña: 1 a 128 caracteres' });
         if (path === '/register') {
-          const user = await db.register(body.username, body.password);
+          const user = await db.register(body.username, body.password, body.device ?? null);
           if (!user) return reply(res, 409, { error: 'Nombre de usuario no disponible' });
-          const session = await db.createSession(user);
-          return reply(res, 201, { user: { ...user, wins: 0, losses: 0, draws: 0 }, ...session });
+          const session = await db.createSession(user, true);
+          return reply(res, 201, loginResponse(user, session, body.device, true));
         }
         const user = await db.login(body.username, body.password);
         if (!user) return reply(res, 401, { error: 'Usuario o contraseña incorrectos' });
-        const session = await db.createSession(user);
-        return reply(res, 200, { user, ...session });
+        const session = await db.createSession(user, true);
+        if (body.device !== undefined) db.claimPrimaryDevice(user.id, body.device);
+        return reply(res, 200, loginResponse(user, session, body.device, true));
       }
       const matchPath = /^\/matches\/([a-f0-9-]{36})$/i.exec(path);
-      if ((req.method === 'GET' && (path === '/me' || matchPath)) || (req.method === 'POST' && path === '/logout')) {
+      const actionPath = /^\/account-profile\/actions\/([a-f0-9-]{36})$/i.exec(path);
+      if ((req.method === 'GET' && (path === '/me' || path === '/account-profile' || path === '/account-photo' || path === '/account-details' || matchPath || actionPath)) ||
+          (req.method === 'POST' && (path === '/logout' || path === '/account-profile/actions' || path === '/device-status' ||
+            path === '/account-photo' || path === '/account-details' || path === '/account-password'))) {
         const token = tokenFrom(req);
         const user = token ? await db.session(token) : null;
         if (!user) return reply(res, 401, { error: 'Sesión inválida o vencida' });
+        if (secure && (!user.password_authenticated || !secure.isRegistered(user.id))) {
+          return reply(res, 401, { error: 'Inicia sesión con tu clave' });
+        }
         if (path === '/logout') {
           await db.logout(token);
           games.logout(user.id, token);
           return reply(res, 200, { ok: true });
+        }
+        if (path === '/account-profile') return reply(res, 200, db.accountProfileSnapshot(user));
+        if (path === '/account-details' || path === '/account-password') {
+          if (options.accountDetailsEnabled !== true || !user.password_authenticated) {
+            return reply(res, 403, { error: 'Los datos de cuenta están desactivados' });
+          }
+          if (path === '/account-details') {
+            if (req.method === 'GET') return reply(res, 200, { details: db.accountDetails(user.id) });
+            const body = await readBody(req);
+            if (secure && (body.email !== undefined || body.phone !== undefined)) {
+              return reply(res, 403, { error: 'El cambio de datos aún no está disponible' });
+            }
+            if ((body.email === undefined && body.phone === undefined) ||
+                (body.email !== undefined && !validEmail(body.email)) ||
+                (body.phone !== undefined && !validPhone(body.phone)) ||
+                Object.keys(body).some(key => key !== 'email' && key !== 'phone')) {
+              return reply(res, 400, { error: 'Correo o teléfono inválido' });
+            }
+            return reply(res, 200, { details: db.updateAccountDetails(user.id, body) });
+          }
+          if (!rateAllowed(req)) return reply(res, 429, { error: 'Demasiados intentos; inténtalo más tarde' });
+          const body = await readBody(req);
+          if (!validPassword(body.currentPassword) || !validPassword(body.newPassword) || (secure && !strongPassword(body.newPassword))) {
+            return reply(res, 400, { error: 'Clave inválida' });
+          }
+          if (!await db.changePassword(user.id, token, body.currentPassword, body.newPassword)) {
+            return reply(res, 403, { error: 'La clave actual no es correcta' });
+          }
+          const active = games.connections.get(user.id);
+          if (active && active.token !== token) active.socket.close(4003, 'Sesión cerrada');
+          return reply(res, 200, { ok: true });
+        }
+        if (actionPath) {
+          if (!ACTION_ID.test(actionPath[1])) return reply(res, 400, { error: 'Identificador de acción inválido' });
+          const action = db.accountProfileActionStatus(user, actionPath[1]);
+          return action ? reply(res, 200, action) : reply(res, 404, { error: 'Acción de cuenta no encontrada' });
+        }
+        if (path === '/account-photo') {
+          if (req.method === 'POST') {
+            const body = await readBody(req, MAX_PHOTO_BODY);
+            if (body.photo !== null && !validPhoto(body.photo)) return reply(res, 400, { error: 'Foto de perfil inválida' });
+            db.setAccountPhoto(user.id, body.photo);
+          }
+          return reply(res, 200, { photo: db.accountPhoto(user.id) });
+        }
+        if (path === '/device-status') {
+          const body = await readBody(req);
+          if (typeof body.device !== 'string' || !DEVICE.test(body.device)) {
+            return reply(res, 400, { error: 'Dispositivo inválido' });
+          }
+          return reply(res, 200, { primaryDevice: db.claimPrimaryDevice(user.id, body.device) });
+        }
+        if (path === '/account-profile/actions') {
+          const body = await readBody(req);
+          if (typeof body.id !== 'string' || !ACTION_ID.test(body.id) || !body.action ||
+              typeof body.action !== 'object' || Array.isArray(body.action)) {
+            return reply(res, 400, { error: 'Acción de cuenta inválida' });
+          }
+          return reply(res, 200, db.accountProfileAction(user, body.id, body.action));
         }
         if (matchPath) {
           const match = await db.match(matchPath[1], user.id);
           if (!match) return reply(res, 404, { error: 'Duelo no encontrado' });
           return reply(res, 200, { match });
         }
-        return reply(res, 200, { user: games.publicUser(user) });
+        return reply(res, 200, { user: games.publicUser(user), deviceRegistration: true, photoSync: true, settingsSync: true, teamSync: true,
+          ...(options.accountDetailsEnabled === true && user.password_authenticated ? { accountDetailsSync: true } : {}),
+          ...(games.authoritativeProfiles ? { progressSync: true } : {}) });
       }
       return reply(res, 404, { error: 'Ruta no encontrada' });
     } catch (error) {
@@ -149,10 +325,14 @@ export function createServer(db, options = {}) {
         if (authenticating || message?.type !== 'auth' || typeof message.token !== 'string' || !TOKEN.test(message.token)) {
           return ws.close(4003, 'Autenticación requerida');
         }
+        if (games.authoritativeProfiles && message.profileProtocol !== 1) return ws.close(4003, 'Actualiza Alondra');
         authenticating = true;
         try {
           const found = await db.session(message.token);
           if (!found || ws.readyState !== 1) return ws.close(4003, 'Sesión inválida o vencida');
+          if (secure && (!found.password_authenticated || !secure.isRegistered(found.id))) {
+            return ws.close(4003, 'Inicia sesión con tu clave');
+          }
           user = found;
           clearTimeout(authTimeout);
           games.connect(user, ws, message.token);
