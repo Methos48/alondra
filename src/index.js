@@ -16,7 +16,12 @@ const databasePath = process.env.DATABASE_PATH
 mkdirSync(dirname(databasePath), { recursive: true });
 const db = new Database(databasePath);
 db.init();
-const server = createServer(db, { authoritativeProfiles: true });
+const developmentBalances = process.env.ALONDRA_DEVELOPMENT_BALANCES ?? '1';
+if (developmentBalances !== '0' && developmentBalances !== '1') {
+  console.error('ALONDRA_DEVELOPMENT_BALANCES debe ser 0 o 1.');
+  process.exit(1);
+}
+const server = createServer(db, { authoritativeProfiles: true, developmentBalances: developmentBalances === '1' });
 server.listen(port, '0.0.0.0', () => console.log(`Alondra escucha en el puerto ${port}`));
 
 function shutdown() {

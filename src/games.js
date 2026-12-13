@@ -582,7 +582,7 @@ export class Games {
     } else this.error(user, 'Acción inválida');
   }
 
-  sendState(match) {
+  sendState(match, includeIdentity = true) {
     const sides = match.battle.sides.map(side => {
       const { grid, nextRow, rise, time, score, comboCount, bestCombo, mana, pending, swapCount,
         shieldT, reflectT, noRiseT, frozenT, silenceT, dangerT, manaXT,
@@ -591,8 +591,11 @@ export class Games {
         shieldT, reflectT, noRiseT, frozenT, silenceT, dangerT, manaXT,
         colLockT, colLockFrom, colLockTo, blindT, blindF };
       const drag = match.slides.get(match.players[side.id].id);
+      const user = match.players[side.id];
+      const clan = includeIdentity ? this.db.clanOf(user.id) : null;
       return {
         username: side.cfg.name, active: side.active, staff: side.staff, cooldowns: side.cooldowns, lastPowers: side.lastPowers,
+        ...(includeIdentity ? { clan: clan?.name ?? 'Sin clan', photo: this.db.accountPhoto(user.id) } : {}),
         input: { ack: side.inputAck ?? 0, drag: drag ? { id: drag.id, x: drag.x, y: drag.y,
           stopped: drag.stopped || side.board.at(drag.x, drag.y) !== drag.cell } : null },
         pendingPowers: side.pendingPowers.map(({ at, power }) => ({ at, power })),
@@ -675,7 +678,7 @@ export class Games {
         this.sendState(match);
         this.saveResult(match, now);
       } else if (now - match.lastSnapshot >= 95) {
-        this.sendState(match);
+        this.sendState(match, false);
         match.lastSnapshot = now;
       }
     }

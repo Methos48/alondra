@@ -1,8 +1,10 @@
 import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, createHash } from 'node:crypto';
 import SQLite from 'better-sqlite3-multiple-ciphers';
 import { promisify } from 'node:util';
-import { applyAccountAction, grantCombatRewards, newAccountProfile, rollTasks } from './account-profile.js';
-import { crearEstadoComprasPrueba } from '../build/compras-prueba.js';
+import { applyAccountAction, grantCombatRewards, newAccountProfile, normalizeAccountHeroProgress, rollTasks } from './account-profile.js';
+import { actualizarObjetoPrueba, comprarPiezaPrueba, crearEstadoComprasPrueba, DecoracionError,
+  quitarObjetoPrueba, usarPiezaPrueba } from '../build/compras-prueba.js';
+import { emptyClanDecoration, normalizarEscudosClan, piezasClan, validClanDecoration } from '../build/clan-decoration.js';
 
 const scrypt = promisify(scryptCallback);
 const digest = token => createHash('sha256').update(token).digest('hex');
@@ -87,6 +89,20 @@ export class Database {
         clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
         joined_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
       );
+      CREATE TABLE IF NOT EXISTS clan_subleaders (
+        user_id TEXT PRIMARY KEY REFERENCES clan_members(user_id) ON DELETE CASCADE,
+        clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS clan_decorations (
+        clan_id TEXT PRIMARY KEY REFERENCES clans(id) ON DELETE CASCADE,
+        state_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS clan_decoration_actions (
+        clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        action_id TEXT NOT NULL, action_json TEXT NOT NULL,
+        PRIMARY KEY (clan_id, user_id, action_id)
+      );
       CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL,
@@ -163,7 +179,9 @@ export class Database {
   }
 
   clanMembers(clanId) {
-    return this.db.prepare(`SELECT u.id, u.username FROM clan_members m JOIN users u ON u.id = m.user_id
+    return this.db.prepare(`SELECT u.id, u.username,
+      EXISTS(SELECT 1 FROM clan_subleaders s WHERE s.user_id = u.id AND s.clan_id = m.clan_id) AS subleader
+      FROM clan_members m JOIN users u ON u.id = m.user_id
       WHERE m.clan_id = ? ORDER BY m.joined_at, u.username_key`).all(clanId);
   }
 
@@ -225,6 +243,82 @@ export class Database {
       }
       if (clan.leader_id === userId) this.db.prepare('UPDATE clans SET leader_id = ? WHERE id = ?').run(next.id, clan.id);
       return { id: clan.id, deleted: false };
+    });
+  }
+
+  clanDecoration(clanId) {
+    const row = this.db.prepare('SELECT state_json FROM clan_decorations WHERE clan_id = ?').get(clanId);
+    const state = row ? JSON.parse(row.state_json) : emptyClanDecoration();
+    if (!validClanDecoration(state)) throw new Error('Decoración de clan guardada inválida');
+    if (normalizarEscudosClan(state)) {
+      this.db.prepare('UPDATE clan_decorations SET state_json = ? WHERE clan_id = ?').run(JSON.stringify(state), clanId);
+    }
+    return state;
+  }
+
+  setClanSubleader(userId, username, enabled) {
+    return this.transaction(() => {
+      const clan = this.clanOf(userId);
+      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede nombrar sublíderes' };
+      const member = this.clanMembers(clan.id).find(m => m.username === username && m.id !== userId);
+      if (!member) return { error: 'Miembro de clan inválido' };
+      if (enabled) this.db.prepare('INSERT OR IGNORE INTO clan_subleaders (user_id, clan_id) VALUES (?,?)').run(member.id, clan.id);
+      else this.db.prepare('DELETE FROM clan_subleaders WHERE user_id = ?').run(member.id);
+      return { id: clan.id };
+    });
+  }
+
+  clanDecorationAction(user, clanId, actionId, revision, action) {
+    return this.transaction(() => {
+      const clan = this.clanOf(user.id);
+      if (!clan || clan.id !== clanId) return { error: 'Ya no perteneces a este clan' };
+      const actionJson = JSON.stringify(action);
+      const previous = this.db.prepare('SELECT action_json FROM clan_decoration_actions WHERE clan_id = ? AND user_id = ? AND action_id = ?')
+        .get(clanId, user.id, actionId);
+      if (previous) return previous.action_json === actionJson ? { id: clanId } : { error: 'Identificador de acción ya utilizado' };
+      const state = this.clanDecoration(clanId);
+      if (state.revision !== revision) return { error: 'La decoración cambió. Revisa el clan y vuelve a intentarlo' };
+      const editor = clan.leader_id === user.id || this.clanMembers(clanId).some(m => m.id === user.id && m.subleader);
+      if (action.type !== 'buy' && !editor) return { error: 'Solo el líder y los sublíderes pueden decorar el clan' };
+      const profile = this.accountProfile(user);
+      const working = { ...state, saldos: { ...profile.decoracionPrueba.saldos } };
+      try {
+        if (action.type === 'buy' || action.type === 'use') {
+          const piece = piezasClan.find(p => p.imagen === action.piece && p.categoria !== 'Aros');
+          if (!piece) return { error: 'Artículo de clan inválido' };
+          if (action.type === 'buy') {
+            const result = comprarPiezaPrueba(working, action.piece, profile, piezasClan);
+            if (result !== 'comprada') return { error: 'Oro insuficiente' };
+            this.db.prepare('UPDATE account_profiles SET profile_json = ?, revision = revision + 1 WHERE user_id = ?')
+              .run(JSON.stringify(profile), user.id);
+          } else usarPiezaPrueba(working, action.piece, action.unit, piezasClan);
+        } else if (action.type === 'update') {
+          if (!action.object || typeof action.object !== 'object' || Array.isArray(action.object)) return { error: 'Adorno inválido' };
+          actualizarObjetoPrueba(working, action.object);
+        } else if (action.type === 'remove') quitarObjetoPrueba(working, action.piece, action.unit);
+        else if (action.type === 'clear_background') delete working.decoracion.paisaje;
+        else return { error: 'Acción de clan inválida' };
+      } catch (error) {
+        if (error instanceof DecoracionError) return { error: error.message };
+        throw error;
+      }
+      state.revision++;
+      this.db.prepare(`INSERT INTO clan_decorations (clan_id, state_json) VALUES (?,?)
+        ON CONFLICT(clan_id) DO UPDATE SET state_json = excluded.state_json`).run(clanId, JSON.stringify(state));
+      this.db.prepare('INSERT INTO clan_decoration_actions (clan_id, user_id, action_id, action_json) VALUES (?,?,?,?)')
+        .run(clanId, user.id, actionId, actionJson);
+      return { id: clanId };
+    });
+  }
+
+  dissolveClan(userId) {
+    return this.transaction(() => {
+      const clan = this.clanOf(userId);
+      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede disolver el clan' };
+      const members = this.clanMembers(clan.id);
+      this.db.prepare('DELETE FROM chat_messages WHERE channel = ?').run(`clan:${clan.id}`);
+      this.db.prepare('DELETE FROM clans WHERE id = ?').run(clan.id);
+      return { members };
     });
   }
 
@@ -368,10 +462,15 @@ export class Database {
     }
     const profile = JSON.parse(row.profile_json);
     if (profile.decoracionPrueba === undefined) profile.decoracionPrueba = crearEstadoComprasPrueba();
+    if (profile.cartasPersonajes === undefined) profile.cartasPersonajes = {};
+    normalizeAccountHeroProgress(profile);
     const stats = this.db.prepare('SELECT username, combat_wins, combat_losses, combat_draws FROM users WHERE id = ?').get(user.id);
     profile.name = stats.username;
     profile.wins = stats.combat_wins; profile.losses = stats.combat_losses; profile.draws = stats.combat_draws;
     profile.photo = this.accountPhoto(user.id);
+    const clan = this.clanOf(user.id);
+    profile.clan = clan?.name ?? 'Sin clan';
+    profile.clanShield = clan ? this.clanDecoration(clan.id).decoracion.escudo : undefined;
     profile.team = profile.teams[profile.activeTeam];
     const today = Math.floor(Date.now() / 86400000);
     if (profile.tasks.day < today) rollTasks(profile, today);
@@ -394,7 +493,7 @@ export class Database {
       ON CONFLICT(user_id) DO UPDATE SET photo = excluded.photo`).run(userId, photo);
   }
 
-  accountProfileAction(user, actionId, action) {
+  accountProfileAction(user, actionId, action, developmentBalances = false) {
     return this.transaction(() => {
       const actionJson = JSON.stringify(action);
       const previous = this.db.prepare(
@@ -405,7 +504,7 @@ export class Database {
         return { ...this.accountProfileSnapshot(user), result: JSON.parse(previous.result_json), replayed: true };
       }
       const profile = this.accountProfile(user);
-      const result = applyAccountAction(profile, action);
+      const result = applyAccountAction(profile, action, undefined, undefined, developmentBalances);
       this.db.prepare('UPDATE account_profiles SET profile_json = ?, revision = revision + 1 WHERE user_id = ?')
         .run(JSON.stringify(profile), user.id);
       this.db.prepare('INSERT INTO account_profile_actions (user_id, action_id, action_json, result_json) VALUES (?,?,?,?)')

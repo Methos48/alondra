@@ -222,7 +222,7 @@ export function createServer(db, options = {}) {
           games.logout(user.id, token);
           return reply(res, 200, { ok: true });
         }
-        if (path === '/account-profile') return reply(res, 200, db.accountProfileSnapshot(user));
+        if (path === '/account-profile') return reply(res, 200, { ...db.accountProfileSnapshot(user), developmentBalances: options.developmentBalances === true });
         if (path === '/account-details' || path === '/account-password') {
           if (options.accountDetailsEnabled !== true || !user.password_authenticated) {
             return reply(res, 403, { error: 'Los datos de cuenta están desactivados' });
@@ -279,7 +279,7 @@ export function createServer(db, options = {}) {
               typeof body.action !== 'object' || Array.isArray(body.action)) {
             return reply(res, 400, { error: 'Acción de cuenta inválida' });
           }
-          return reply(res, 200, db.accountProfileAction(user, body.id, body.action));
+          return reply(res, 200, db.accountProfileAction(user, body.id, body.action, options.developmentBalances === true));
         }
         if (matchPath) {
           const match = await db.match(matchPath[1], user.id);

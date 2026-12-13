@@ -30,6 +30,113 @@ function prepareCast(battle, tier) {
   return side;
 }
 
+function putBlock(board, x, y, options = {}) {
+  const block = { kind: 'b', id: y * 7 + x, x, y, w: 1, lvl: 1, ay: 0, flash: 0, ...options };
+  for (let k = 0; k < block.w; k++) board.grid[board.idx(x + k, y)] = block;
+  return block;
+}
+
+test('una combinación propaga la rotura por los lados y se detiene en un bloque de dos niveles', () => {
+  const battle = battleFor('eira');
+  const board = battle.sides[0].board;
+  board.grid.fill(null);
+  for (let x = 0; x < 3; x++) board.grid[board.idx(x, 11)] = board.newGem('agua');
+  const bar = putBlock(board, 3, 11, { w: 2 });
+  const next = putBlock(board, 5, 11);
+  const resistant = putBlock(board, 6, 11, { lvl: 2 });
+  const behind = putBlock(board, 6, 10);
+  const branch = putBlock(board, 4, 10);
+  const branchEnd = putBlock(board, 4, 9);
+  const diagonal = putBlock(board, 2, 9);
+  board.update(0);
+  for (const block of [bar, next, branch, branchEnd]) assert.equal(board.at(block.x, block.y).kind, 'g');
+  assert.equal(board.at(6, 11), resistant);
+  assert.equal(resistant.lvl, 1);
+  assert.equal(board.at(6, 10), behind);
+  assert.equal(board.at(2, 9), diagonal);
+  assert.equal(battle.events.filter(event => event.t === 'blockFree').length, 4);
+});
+
+test('la cadena respeta el elemento permitido o inmune y no atraviesa un bloqueo incompatible', () => {
+  for (const [restriction, breaks] of [
+    [{ only: 'agua' }, true], [{ only: 'fuego' }, false],
+    [{ immune: 'fuego' }, true], [{ immune: 'agua' }, false],
+  ]) {
+    const board = battleFor('eira').sides[0].board;
+    board.grid.fill(null);
+    for (let x = 0; x < 3; x++) board.grid[board.idx(x, 11)] = board.newGem('agua');
+    putBlock(board, 3, 11);
+    const restricted = putBlock(board, 4, 11, restriction);
+    const behind = putBlock(board, 5, 11);
+    board.update(0);
+    assert.equal(board.at(3, 11).kind, 'g');
+    assert.equal(board.at(4, 11).kind, breaks ? 'g' : 'b');
+    assert.equal(board.at(5, 11).kind, breaks ? 'g' : 'b');
+    if (!breaks) { assert.equal(board.at(4, 11), restricted); assert.equal(board.at(5, 11), behind); }
+  }
+});
+
+test('las combinaciones simultáneas conservan sus elementos sin golpear dos veces el mismo bloque', () => {
+  const battle = battleFor('eira');
+  const board = battle.sides[0].board;
+  board.grid.fill(null);
+  for (let x = 0; x < 3; x++) {
+    board.grid[board.idx(x, 11)] = board.newGem('agua');
+    board.grid[board.idx(x, 10)] = board.newGem(['luz', 'agua', 'naturaleza'][x]);
+    board.grid[board.idx(x, 9)] = board.newGem('fuego');
+  }
+  putBlock(board, 3, 11);
+  putBlock(board, 3, 10);
+  putBlock(board, 3, 9);
+  putBlock(board, 4, 11, { only: 'fuego' });
+  putBlock(board, 5, 11);
+  const resistant = putBlock(board, 4, 10, { lvl: 2 });
+  board.update(0);
+  assert.equal(board.at(4, 11).kind, 'g');
+  assert.equal(board.at(5, 11).kind, 'g');
+  assert.equal(board.at(4, 10), resistant);
+  assert.equal(resistant.lvl, 1);
+  assert.equal(battle.events.filter(event => event.t === 'blockFree').length, 5);
+});
+
+test('al liberar un bloque se transmite su aspecto anterior sin alterar las restricciones', () => {
+  const battle = battleFor('eira');
+  const board = battle.sides[0].board;
+  board.grid.fill(null);
+  assert.equal(board.spawn({ w: 2, lvl: 2, element: 'fuego', only: 'agua', x: 0 }), true);
+  const block = board.blocks()[0];
+  assert.equal(board.unlock(block, 1, 'fuego'), false);
+  assert.equal(block.lvl, 2);
+  assert.equal(board.unlock(block, 1, 'agua'), true);
+  assert.equal(block.lvl, 1);
+  assert.equal(board.unlock(block, 1, 'agua'), true);
+  const event = battle.events.find(event => event.t === 'blockFree');
+  assert.equal(event.block.lvl, 1);
+  assert.equal(event.block.only, 'agua');
+  assert.equal(event.block.element, 'fuego');
+  assert.equal(event.block.w, 2);
+  assert.equal(board.at(0, 0).kind, 'g');
+  assert.equal(board.at(1, 0).kind, 'g');
+});
+
+test('el nivel del personaje potencia ataques y defensa con el mismo bono del cliente', () => {
+  const results = [1, 10].map(level => {
+    const attack = battleFor('azariel'), attacker = prepareCast(attack, 1);
+    attacker.hero.lvl = level;
+    assert.equal(attack.powerMul(attacker, attacker.hero, 0), (1 + 0.05 * (level - 1)) * 1.1);
+    assert.equal(attack.cast(attacker, 0), true);
+    attacker.hero.sk[0] = 4;
+    assert.equal(attack.powerMul(attacker, attacker.hero, 0), (1 + 0.05 * (level - 1)) * 1.6 * 1.1);
+    const defense = battleFor('everard'), defender = prepareCast(defense, 1);
+    defender.hero.lvl = level;
+    assert.equal(defense.cast(defender, 0), true);
+    return { blocks: attack.sides[1].board.pending.length, reflect: defender.board.reflectT };
+  });
+  assert.equal(results[0].blocks, 1);
+  assert.equal(results[1].blocks, 2);
+  assert.ok(results[1].reflect > results[0].reflect);
+});
+
 test('el motor del servidor conserva cinco minutos individuales y ocho por equipos', () => {
   for (const count of [2, 4]) {
     const initial = battleFor('eira');

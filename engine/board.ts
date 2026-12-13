@@ -220,12 +220,12 @@ export class Board {
     return true;
   }
 
-  private blockToGems(b: Block): void {
+  private blockToGems(b: Block, previous: Block): void {
     for (let k = 0; k < b.w; k++) {
       const g = this.newGem(); g.ay = 0; g.pop = 0;
       this.grid[this.idx(b.x + k, b.y)] = g;
     }
-    this.onEvent('blockFree', b);
+    this.onEvent('blockFree', previous);
   }
 
   /** Quita niveles a un bloque. byElem: elemento de la combinación (respeta only/immune). */
@@ -234,8 +234,9 @@ export class Board {
       if (b.immune === byElem) return false;
       if (b.only && b.only !== byElem) return false;
     }
+    const previous = { ...b };
     b.lvl -= full ? b.lvl : levels; b.flash = 0.25;
-    if (b.lvl <= 0) { this.blockToGems(b); return true; }
+    if (b.lvl <= 0) { this.blockToGems(b, previous); return true; }
     if (b.lvl === 1) b.cover = b.only ? b.cover : undefined;
     return true;
   }
@@ -366,8 +367,36 @@ export class Board {
         if (n && n.kind === 'b') { if (!touched.has(n)) touched.set(n, new Set()); touched.get(n)!.add(g.e); }
       }
     }
-    for (const [b, es] of touched) {
-      for (const e of es) { if (this.unlock(b, 1, e)) break; }
+    if (touched.size) {
+      const neighbors = new Map<Block, Set<Block>>();
+      for (const b of this.blocks()) {
+        const adjacent = new Set<Block>();
+        const add = (x: number, y: number) => {
+          const cell = this.at(x, y);
+          if (cell && cell.kind === 'b' && cell !== b) adjacent.add(cell);
+        };
+        add(b.x - 1, b.y); add(b.x + b.w, b.y);
+        for (let x = b.x; x < b.x + b.w; x++) { add(x, b.y - 1); add(x, b.y + 1); }
+        neighbors.set(b, adjacent);
+      }
+      const queue: [Block, Elem][] = [];
+      for (const [b, elements] of touched) for (const element of elements) queue.push([b, element]);
+      const seen = new Map<Block, Set<Elem>>();
+      const broken = new Set<Block>(), stopped = new Set<Block>();
+      for (let i = 0; i < queue.length; i++) {
+        const [b, element] = queue[i];
+        if (!seen.has(b)) seen.set(b, new Set());
+        const elements = seen.get(b)!;
+        if (elements.has(element)) continue;
+        elements.add(element);
+        if (stopped.has(b) || b.immune === element || (b.only && b.only !== element)) continue;
+        if (!broken.has(b)) {
+          this.unlock(b, 1, element);
+          if (b.lvl > 0) { stopped.add(b); continue; }
+          broken.add(b);
+        }
+        for (const neighbor of neighbors.get(b)!) queue.push([neighbor, element]);
+      }
     }
     this.comboAcc += m.size; this.chain++; this.quiet = 0;
     for (const k in elemCount) this.comboElems[k] = (this.comboElems[k] || 0) + elemCount[k];

@@ -1,11 +1,11 @@
-import { piezas } from './catalogo-tienda.js';
+import { piezas, type PiezaDecoracion } from './catalogo-tienda.js';
 
 export type TipoMoneda = 'especial' | 'oro' | 'plata' | 'bronce';
 type SaldosMonedas = Record<TipoMoneda, number>;
 type PerfilPrueba = number | string | EstadoPrueba;
 
 export interface PrecioPrueba {
-  moneda: TipoMoneda;
+  moneda: 'oro';
   cantidad: number;
 }
 
@@ -27,6 +27,7 @@ export interface ObjetoPerfilPrueba {
 export interface DecoracionPrueba {
   paisaje?: string;
   aro?: string;
+  escudo?: string;
   objetos: ObjetoPerfilPrueba[];
 }
 
@@ -40,18 +41,19 @@ export function crearEstadoComprasPrueba(): EstadoPrueba {
   };
 }
 
-export function estadoComprasPruebaValido(value: unknown): value is EstadoPrueba {
+export function estadoComprasPruebaValido(value: unknown, catalogo: readonly PiezaDecoracion[] = piezas): value is EstadoPrueba {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const state = value as Record<string, unknown>, balances = state.saldos;
   if (!balances || typeof balances !== 'object' || Array.isArray(balances)) return false;
   const amounts = balances as Record<string, unknown>;
   if (!monedas.every(key => typeof amounts[key] === 'number' && Number.isSafeInteger(amounts[key]) && (amounts[key] as number) >= 0) ||
-      !Array.isArray(state.piezas) || !state.piezas.every(id => typeof id === 'string' && piezas.some(piece => piece.imagen === id))) return false;
+      !Array.isArray(state.piezas) || !state.piezas.every(id => typeof id === 'string' && catalogo.some(piece => piece.imagen === id))) return false;
   const decor = state.decoracion;
   if (!decor || typeof decor !== 'object' || Array.isArray(decor)) return false;
   const d = decor as Record<string, unknown>, owned = state.piezas;
-  if ((d.paisaje !== undefined && (!owned.includes(d.paisaje) || !piezas.some(p => p.imagen === d.paisaje && p.categoria === 'Paisajes'))) ||
-      (d.aro !== undefined && (!owned.includes(d.aro) || !piezas.some(p => p.imagen === d.aro && p.categoria === 'Aros'))) ||
+  if ((d.paisaje !== undefined && (!owned.includes(d.paisaje) || !catalogo.some(p => p.imagen === d.paisaje && p.categoria === 'Paisajes'))) ||
+      (d.aro !== undefined && (!owned.includes(d.aro) || !catalogo.some(p => p.imagen === d.aro && p.categoria === 'Aros'))) ||
+      (d.escudo !== undefined && (!owned.includes(d.escudo) || !catalogo.some(p => p.imagen === d.escudo && p.categoria === 'Escudos'))) ||
       !Array.isArray(d.objetos)) return false;
   const seen = new Set<string>();
   return d.objetos.every(value => {
@@ -59,7 +61,7 @@ export function estadoComprasPruebaValido(value: unknown): value is EstadoPrueba
     const obj = value as Record<string, unknown>;
     if (typeof obj.piezaId !== 'string' || typeof obj.unidad !== 'number' || !Number.isSafeInteger(obj.unidad) || obj.unidad < 1 ||
         obj.unidad > owned.filter(id => id === obj.piezaId).length ||
-        !piezas.some(p => p.imagen === obj.piezaId && (p.categoria === 'Muebles' || p.categoria === 'Personajes')) ||
+        !catalogo.some(p => p.imagen === obj.piezaId && (p.categoria === 'Muebles' || p.categoria === 'Personajes' || p.categoria === 'Escudos')) ||
         typeof obj.x !== 'number' || !Number.isFinite(obj.x) || obj.x < 0 || obj.x > 1 ||
         typeof obj.y !== 'number' || !Number.isFinite(obj.y) || obj.y < 0 || obj.y > 1 ||
         typeof obj.ancho !== 'number' || !Number.isFinite(obj.ancho) || obj.ancho < 0.08 || obj.ancho > 0.8 ||
@@ -83,12 +85,17 @@ function estadoPerfil(perfilId: PerfilPrueba): EstadoPrueba {
   return estado;
 }
 
-export function obtenerPrecioPrueba(piezaId: string): PrecioPrueba {
-  if (!piezas.some(pieza => pieza.imagen === piezaId)) throw new DecoracionError('La pieza de prueba no es válida.');
+export function obtenerPrecioPrueba(piezaId: string, catalogo: readonly PiezaDecoracion[] = piezas): PrecioPrueba {
+  const pieza = catalogo.find(pieza => pieza.imagen === piezaId);
+  if (!pieza) throw new DecoracionError('La pieza de prueba no es válida.');
+  if (pieza.precioOro !== undefined) {
+    if (!Number.isSafeInteger(pieza.precioOro) || pieza.precioOro <= 0) throw new DecoracionError('El precio de la pieza no es válido.');
+    return { moneda: 'oro', cantidad: pieza.precioOro };
+  }
   let hash = 2166136261;
   for (let i = 0; i < piezaId.length; i++) hash = Math.imul(hash ^ piezaId.charCodeAt(i), 16777619);
   const value = hash >>> 0;
-  return { moneda: monedas[value % monedas.length], cantidad: (Math.floor(value / monedas.length) % 999) + 1 };
+  return { moneda: 'oro', cantidad: (Math.floor(value / monedas.length) % 999) + 1 };
 }
 
 export function obtenerEstadoComprasPrueba(perfilId: PerfilPrueba): { saldos: SaldosMonedas; piezas: string[] } {
@@ -96,14 +103,14 @@ export function obtenerEstadoComprasPrueba(perfilId: PerfilPrueba): { saldos: Sa
   return { saldos: { ...estado.saldos }, piezas: [...estado.piezas] };
 }
 
-export function comprarPiezaPrueba(perfilId: PerfilPrueba, piezaId: string): 'comprada' | 'duplicada' | 'saldo-insuficiente' {
+export function comprarPiezaPrueba(perfilId: PerfilPrueba, piezaId: string, cartera: { gold: number }, catalogo: readonly PiezaDecoracion[] = piezas): 'comprada' | 'saldo-insuficiente' {
   const estado = estadoPerfil(perfilId);
-  const pieza = piezas.find(item => item.imagen === piezaId);
+  const pieza = catalogo.find(item => item.imagen === piezaId);
   if (!pieza) throw new DecoracionError('La pieza no tiene un precio de prueba.');
-  const precio = obtenerPrecioPrueba(piezaId);
-  if ((pieza.categoria === 'Paisajes' || pieza.categoria === 'Aros') && estado.piezas.includes(piezaId)) return 'duplicada';
-  if (estado.saldos[precio.moneda] < precio.cantidad) return 'saldo-insuficiente';
-  estado.saldos[precio.moneda] -= precio.cantidad;
+  const precio = obtenerPrecioPrueba(piezaId, catalogo);
+  if (!Number.isSafeInteger(cartera.gold) || cartera.gold < 0) throw new DecoracionError('El saldo de oro no es válido.');
+  if (cartera.gold < precio.cantidad) return 'saldo-insuficiente';
+  cartera.gold -= precio.cantidad;
   estado.piezas.push(piezaId);
   return 'comprada';
 }
@@ -113,15 +120,16 @@ export function obtenerDecoracionPrueba(perfilId: PerfilPrueba): DecoracionPrueb
   return { ...decoracion, objetos: decoracion.objetos.map(objeto => ({ ...objeto })) };
 }
 
-export function usarPiezaPrueba(perfilId: PerfilPrueba, piezaId: string, unidad: number): void {
+export function usarPiezaPrueba(perfilId: PerfilPrueba, piezaId: string, unidad: number, catalogo: readonly PiezaDecoracion[] = piezas): void {
   const estado = estadoPerfil(perfilId);
-  const pieza = piezas.find(item => item.imagen === piezaId);
+  const pieza = catalogo.find(item => item.imagen === piezaId);
   const cantidad = estado.piezas.filter(id => id === piezaId).length;
   if (!pieza || !Number.isSafeInteger(unidad) || unidad < 1 || unidad > cantidad) {
     throw new DecoracionError('La pieza no pertenece a la biblioteca de prueba.');
   }
   if (pieza.categoria === 'Paisajes') estado.decoracion.paisaje = piezaId;
   else if (pieza.categoria === 'Aros') estado.decoracion.aro = piezaId;
+  else if (pieza.categoria === 'Escudos') estado.decoracion.escudo = piezaId;
   else if (!estado.decoracion.objetos.some(objeto => objeto.piezaId === piezaId && objeto.unidad === unidad)) {
     estado.decoracion.objetos.push({ piezaId, unidad, x: 0.5, y: 0.5, ancho: 0.3, bloqueado: false });
   }
@@ -147,6 +155,5 @@ export function quitarObjetoPrueba(perfilId: PerfilPrueba, piezaId: string, unid
   const objetos = estadoPerfil(perfilId).decoracion.objetos;
   const indice = objetos.findIndex(objeto => objeto.piezaId === piezaId && objeto.unidad === unidad);
   if (indice < 0) throw new DecoracionError('No se encontró el adorno en el perfil.');
-  if (objetos[indice].bloqueado) throw new DecoracionError('Desfija el adorno antes de quitarlo.');
   objetos.splice(indice, 1);
 }

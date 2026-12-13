@@ -20,6 +20,11 @@ export interface LastPower { heroId: string; idx: number; at: number }
 export interface PowerWarning { at: number; power: PowerSource }
 interface PendingPower extends PowerWarning { from: number; fx: Fx; multiplier: number }
 
+export const skillBaseMultiplier = (level: number): number => 1 + 0.15 * level;
+export const heroLevelMultiplier = (level: number): number => 1 + 0.05 * (level - 1);
+export const heroBaseMultiplier = (heroLevel: number, skillLevel: number): number =>
+  heroLevelMultiplier(heroLevel) * skillBaseMultiplier(skillLevel);
+
 export class Side {
   board: Board;
   active = 0;
@@ -44,7 +49,7 @@ export type BattleEvent =
   | { t: 'attack'; side: number; n: number }
   | { t: 'staff'; side: number; tier: number }
   | { t: 'denied'; side: number; why: string }
-  | { t: 'blockIn'; side: number } | { t: 'blockFree'; side: number } | { t: 'match'; side: number; n: number; chain: number }
+  | { t: 'blockIn'; side: number } | { t: 'blockFree'; side: number; block?: Block } | { t: 'match'; side: number; n: number; chain: number }
   | { t: 'swap'; side: number } | { t: 'row'; side: number } | { t: 'end'; result: 'win' | 'lose' | 'draw' }
   | { t: 'danger'; side: number };
 
@@ -72,7 +77,7 @@ export class Battle {
       s.board.onEvent = (type, d) => {
         if (type === 'swap') this.events.push({ t: 'swap', side: sid });
         else if (type === 'blockIn') this.events.push({ t: 'blockIn', side: sid });
-        else if (type === 'blockFree') this.events.push({ t: 'blockFree', side: sid });
+        else if (type === 'blockFree') this.events.push({ t: 'blockFree', side: sid, block: d });
         else if (type === 'match') this.events.push({ t: 'match', side: sid, n: d.n, chain: d.chain });
         else if (type === 'row') this.events.push({ t: 'row', side: sid });
       };
@@ -120,9 +125,9 @@ export class Battle {
   }
 
   // ---------- reglas de poder ----------
-  /** Multiplicador de potencia de un héroe (nivel de poder + campo de combate). */
+  /** Multiplicador de potencia (nivel del héroe, habilidad y campo de combate). */
   powerMul(s: Side, h: HeroState, skillIdx: number): number {
-    let m = 1 + 0.15 * (h.sk[skillIdx] || 0);
+    let m = heroBaseMultiplier(h.lvl, h.sk[skillIdx] || 0);
     const f = FIELDS[this.fieldIdx];
     const he = heroElem(h.def);
     if (he === f.elem) m *= 1.1;

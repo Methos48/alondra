@@ -30,6 +30,9 @@ export class Social {
       case 'clan.create': return this.createClan(user, message), true;
       case 'clan.join': return this.joinClan(user, message), true;
       case 'clan.leave': return this.leaveClan(user), true;
+      case 'clan.decorate': return this.decorateClan(user, message), true;
+      case 'clan.subleader': return this.subleader(user, message), true;
+      case 'clan.dissolve': return this.dissolveClan(user), true;
       case 'friend.list': return this.sendFriends(user), true;
       case 'friend.request': return this.requestFriend(user, message), true;
       case 'friend.accept': return this.acceptFriend(user, message), true;
@@ -84,9 +87,11 @@ export class Social {
     const clan = this.db.clanOf(userId);
     if (!clan) return null;
     const members = this.db.clanMembers(clan.id).map(member => ({
-      username: member.username, leader: member.id === clan.leader_id, online: this.games.connections.has(member.id)
+      username: member.username, leader: member.id === clan.leader_id, subleader: Boolean(member.subleader),
+      online: this.games.connections.has(member.id)
     }));
-    return { id: clan.id, name: clan.name, description: clan.description, max: CLAN_MAX_MEMBERS, members };
+    return { id: clan.id, name: clan.name, description: clan.description, max: CLAN_MAX_MEMBERS, members,
+      decoration: this.db.clanDecoration(clan.id) };
   }
 
   sendClan(user) { this.games.to(user, { type: 'clan.info', clan: this.clanInfo(user.id) }); }
@@ -125,6 +130,37 @@ export class Social {
     if (!result) return this.error(user, 'No perteneces a ningún clan');
     this.sendClan(user);
     if (!result.deleted) this.refreshClan(result.id);
+  }
+
+  decorateClan(user, message) {
+    if (typeof message.id !== 'string' || !USER_ID.test(message.id) ||
+        typeof message.actionId !== 'string' || !USER_ID.test(message.actionId) ||
+        !Number.isSafeInteger(message.revision) || message.revision < 0 ||
+        !message.action || typeof message.action !== 'object' || Array.isArray(message.action)) {
+      return this.error(user, 'Acción de clan inválida');
+    }
+    const result = this.db.clanDecorationAction(user, message.id, message.actionId, message.revision, message.action);
+    if (result.error) {
+      this.sendClan(user);
+      return this.games.to(user, { type: 'clan.action', actionId: message.actionId, error: result.error });
+    }
+    this.refreshClan(result.id);
+    this.games.to(user, { type: 'clan.action', actionId: message.actionId });
+  }
+
+  subleader(user, message) {
+    if (typeof message.username !== 'string' || !USERNAME.test(message.username) || typeof message.enabled !== 'boolean') {
+      return this.error(user, 'Sublíder inválido');
+    }
+    const result = this.db.setClanSubleader(user.id, message.username, message.enabled);
+    if (result.error) return this.error(user, result.error);
+    this.refreshClan(result.id);
+  }
+
+  dissolveClan(user) {
+    const result = this.db.dissolveClan(user.id);
+    if (result.error) return this.error(user, result.error);
+    for (const member of result.members) if (this.games.connections.has(member.id)) this.sendClan(member);
   }
 
   /** Avisa a los compañeros de clan y a los amigos cuando alguien entra o sale del servidor. */

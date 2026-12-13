@@ -1,11 +1,16 @@
-export type Categoria = 'Paisajes' | 'Aros' | 'Muebles' | 'Personajes';
+export const CATEGORIAS_PERFIL = ['Aros', 'Paisajes', 'Muebles', 'Personajes'] as const;
+export const CATEGORIAS_CLAN = ['Escudos', 'Paisajes', 'Muebles', 'Personajes'] as const;
+export type Categoria = typeof CATEGORIAS_PERFIL[number];
+export type CategoriaClan = typeof CATEGORIAS_CLAN[number];
 
 interface DatosPieza {
   nombre: string;
   imagen: string;
   imagenMovil?: string;
+  archivoImagen?: string;
   descripcion: string;
   coleccion: string;
+  precioOro?: number;
 }
 
 export interface AjusteAro {
@@ -19,6 +24,8 @@ export type Pieza = DatosPieza & (
   | { categoria: 'Aros'; ajusteAro: AjusteAro }
   | { categoria: Exclude<Categoria, 'Aros'> }
 );
+export type PiezaClan = DatosPieza & { categoria: CategoriaClan };
+export type PiezaDecoracion = Pieza | PiezaClan;
 
 export const raizImagenes = './imagenes/tienda/vista/';
 export const pixies = 'coleccion/cozy/pixies/';
@@ -66,9 +73,26 @@ export const piezas: Pieza[] = [
   })),
 ];
 
+const preciosPerfil: Record<Categoria, number> = { Aros: 1000, Paisajes: 2000, Muebles: 1300, Personajes: 2000 };
+for (const pieza of piezas) {
+  if (pieza.coleccion !== 'Velmoria') continue;
+  const original = pieza.categoria === 'Paisajes' ? pieza.imagenMovil : pieza.imagen;
+  if (!original) throw new Error(`Falta la imagen móvil de ${pieza.nombre}.`);
+  pieza.archivoImagen = original.replace(pixies, 'perfil/coleccion 1/').replace('aura perfil/', 'aros/');
+  pieza.coleccion = 'Colección 1';
+  pieza.precioOro = preciosPerfil[pieza.categoria];
+}
+
+export function rutaImagenPieza(imagen: string): string {
+  const archivo = piezas.find(pieza => pieza.imagen === imagen || pieza.imagenMovil === imagen)?.archivoImagen ?? imagen;
+  return archivo.startsWith('perfil/') || archivo.startsWith('clan/')
+    ? './imagenes/tienda/' + archivo
+    : raizImagenes + archivo;
+}
+
 export function imagenPieza(pieza: Pieza, clase: string): string {
   const fuenteMovil = pieza.imagenMovil
-    ? `<source media="(max-width: 600px)" srcset="${encodeURI(raizImagenes + pieza.imagenMovil)}">`
+    ? `<source media="(max-width: 600px)" srcset="${encodeURI(rutaImagenPieza(pieza.imagenMovil))}">`
     : '';
-  return `<picture>${fuenteMovil}<img class="${clase}" src="${raizImagenes}${pieza.imagen}" alt="" loading="lazy" decoding="async"></picture>`;
+  return `<picture>${fuenteMovil}<img class="${clase}" src="${rutaImagenPieza(pieza.imagen)}" alt="" loading="lazy" decoding="async"></picture>`;
 }

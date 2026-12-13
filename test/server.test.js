@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import crypto from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
-import { readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,12 +18,14 @@ import { Battle, makeHeroState } from '../build/battle.js';
 import { Rng } from '../build/util.js';
 import { piezas } from '../build/catalogo-tienda.js';
 import { obtenerPrecioPrueba } from '../build/compras-prueba.js';
+import { piezasClan } from '../build/clan-decoration.js';
 
 const team = [
   { id: 'eira', lvl: 1, sk: [0, 0, 0] },
   { id: 'aodh', lvl: 1, sk: [0, 0, 0] }
 ];
 const testDatabaseKey = '1'.repeat(64);
+const emptyBattleIdentityDb = { clanOf() { return null; }, accountPhoto() { return null; } };
 const photo = 'data:image/jpeg;base64,' +
   '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/' +
   '2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAEAAQADASIAAhEBAxEB/' +
@@ -88,7 +90,7 @@ test('el motor del servidor utiliza un tablero de doce filas', () => {
 });
 
 test('al cerrar el servidor las desconexiones pendientes no consultan la base', () => {
-  const games = new Games({});
+  const games = new Games({ ...emptyBattleIdentityDb });
   const user = { id: 'cuenta', username: 'Jugador' };
   const socket = { terminate() { games.disconnect(user, socket); } };
   games.connections.set(user.id, { user, socket });
@@ -98,7 +100,7 @@ test('al cerrar el servidor las desconexiones pendientes no consultan la base', 
 });
 
 test('Combate sortea todas las parejas desde tres inscritos y conserva al jugador impar', async () => {
-  const games = new Games({ recordMatch() {} }, { combatDrawMs: 30000 });
+  const games = new Games({ ...emptyBattleIdentityDb, recordMatch() {} }, { combatDrawMs: 30000 });
   clearInterval(games.timer);
   const messages = Array.from({ length: 5 }, () => []);
   const players = messages.map((_, id) => ({ id, username: `Cola${id}` }));
@@ -144,7 +146,7 @@ test('quien quedó sin pareja participa obligatoriamente en el siguiente sorteo'
   });
   syncBuiltinESMExports();
   try {
-    const games = new Games({});
+    const games = new Games({ ...emptyBattleIdentityDb });
     clearInterval(games.timer);
     const players = Array.from({ length: 5 }, (_, id) => ({ id, username: `Cola${id}` }));
     players.forEach(user => games.connections.set(user.id, {
@@ -170,7 +172,7 @@ test('quien quedó sin pareja participa obligatoriamente en el siguiente sorteo'
 });
 
 test('Combate limita la tanda a 400 inscritos y reinicia el reloj si quedan menos de tres', () => {
-  const games = new Games({});
+  const games = new Games({ ...emptyBattleIdentityDb });
   clearInterval(games.timer);
   const players = Array.from({ length: 401 }, (_, id) => ({ id, username: `Cola${id}` }));
   let last;
@@ -193,7 +195,7 @@ test('Combate limita la tanda a 400 inscritos y reinicia el reloj si quedan meno
 });
 
 test('no se puede salir de una pareja después de vencido el plazo del sorteo', () => {
-  const games = new Games({});
+  const games = new Games({ ...emptyBattleIdentityDb });
   clearInterval(games.timer);
   const messages = [];
   const players = Array.from({ length: 4 }, (_, id) => ({ id, username: `Cola${id}` }));
@@ -211,7 +213,7 @@ test('no se puede salir de una pareja después de vencido el plazo del sorteo', 
 
 test('la revancha requiere la aceptación de todos y conserva equipos y héroes', async () => {
   for (const count of [2, 4]) {
-    const games = new Games({ recordMatch() {}, recordTeamMatch() {} });
+    const games = new Games({ ...emptyBattleIdentityDb, recordMatch() {}, recordTeamMatch() {} });
     clearInterval(games.timer);
     const players = Array.from({ length: count }, (_, id) => ({ id, username: `J${id}` }));
     const messages = players.map(() => []);
@@ -248,7 +250,7 @@ test('la revancha requiere la aceptación de todos y conserva equipos y héroes'
 });
 
 test('se cancela la revancha si alguien la rechaza o se desconecta', async () => {
-  const games = new Games({ recordMatch() {} });
+  const games = new Games({ ...emptyBattleIdentityDb, recordMatch() {} });
   clearInterval(games.timer);
   const players = [0, 1].map(id => ({ id, username: `J${id}` }));
   const messages = [[], []];
@@ -271,7 +273,7 @@ test('se cancela la revancha si alguien la rechaza o se desconecta', async () =>
 
 test('en 2 vs 2 pierde el equipo cuyo plazo vence primero aunque un rival siga desconectado', () => {
   let saved;
-  const games = new Games({ recordTeamMatch: (...args) => { saved = args; } });
+  const games = new Games({ ...emptyBattleIdentityDb, recordTeamMatch: (...args) => { saved = args; } });
   clearInterval(games.timer);
   const players = [0, 1, 2, 3].map(id => ({ id }));
   const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [
@@ -291,7 +293,7 @@ test('en 2 vs 2 pierde el equipo cuyo plazo vence primero aunque un rival siga d
 });
 
 test('el servidor conserva el poder, controla su recarga y la envía en el estado', () => {
-  const games = new Games({});
+  const games = new Games({ ...emptyBattleIdentityDb });
   clearInterval(games.timer);
   const player = { id: 1 }, opponent = { id: 2 };
   const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [
@@ -331,7 +333,7 @@ test('el servidor conserva el poder, controla su recarga y la envía en el estad
 });
 
 test('el servidor sube una fila por pulsación y rechaza subidas al tope o durante pausas', () => {
-  const games = new Games({});
+  const games = new Games({ ...emptyBattleIdentityDb });
   clearInterval(games.timer);
   const players = [{ id: 1 }, { id: 2 }];
   const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState('eira'), makeHeroState('aodh')] });
@@ -365,7 +367,7 @@ test('el servidor sube una fila por pulsación y rechaza subidas al tope o duran
 });
 
 test('el servidor procesa el arrastre continuo sin atravesar obstáculos ni continuar tras caer', () => {
-  const games = new Games({});
+  const games = new Games({ ...emptyBattleIdentityDb });
   clearInterval(games.timer);
   const player = { id: 1 }, opponent = { id: 2 };
   const board = new Board(new Rng(1));
@@ -410,7 +412,10 @@ test('el servidor procesa el arrastre continuo sin atravesar obstáculos ni cont
 });
 
 test('el servidor confirma movimientos y transmite el mismo estado compacto a todos', () => {
-  const games = new Games({});
+  const games = new Games({
+    clanOf(id) { return { id: 'clan', name: `Clan ${id}` }; },
+    accountPhoto() { return photo; },
+  });
   clearInterval(games.timer);
   const players = Array.from({ length: 4 }, (_, id) => ({ id, username: `J${id}` }));
   const config = name => ({ name, level: 1, clan: 'Sin clan', heroes: [
@@ -437,6 +442,11 @@ test('el servidor confirma movimientos y transmite el mismo estado compacto a to
   assert.equal(state.sides[0].board.grid[board.idx(2, H - 1)].e, 'fuego');
   assert.equal('rng' in state.sides[0].board, false);
   assert.equal('lastIn' in state.sides[0].board, false);
+  assert.deepEqual(state.sides.map(side => [side.clan, side.photo]),
+    players.map(player => [`Clan ${player.id}`, photo]));
+  games.sendState(match, false);
+  const compact = JSON.parse(sent[0].at(-1));
+  assert.ok(compact.sides.every(side => side.clan === undefined && side.photo === undefined));
   games.action(players[0], { id: 'test', action: { type: 'slide', x: 0, y: H - 1, targetX: 3, dragId: 1, seq: 1 } });
   assert.equal(board.at(2, H - 1).e, 'fuego');
   assert.match(JSON.parse(sent[0].at(-1)).message, /Secuencia/);
@@ -547,7 +557,7 @@ test('el perfil de cuenta valida acciones, las aísla y evita repetirlas', async
     assert.equal(initial.gold, 300);
     assert.equal(initial.gems, 10);
     assert.equal(initial.name, 'PerfilA');
-    assert.ok(Object.keys(initial.owned).length > 20);
+    assert.deepEqual(Object.keys(initial.owned).sort(), ['aodh', 'eira', 'garland']);
     assert.deepEqual(initial.team, ['eira', 'aodh']);
 
     const dailyId = randomUUID();
@@ -581,9 +591,16 @@ test('el perfil de cuenta valida acciones, las aísla y evita repetirlas', async
     assert.equal((await app.request('/account-profile/actions/00000000-0000-0000-0000-000000000000', null, a.token, 'GET')).status, 400);
     assert.equal((await action(a.token, dailyId, { type: 'exchange_gems', pack: 0 })).status, 409);
 
+    const progress = app.db.accountProfile(a.user);
+    progress.cartasPersonajes = { eira: 2 };
+    app.db.db.prepare('UPDATE account_profiles SET profile_json = ? WHERE user_id = ?').run(JSON.stringify(progress), a.user.id);
+    const firstSkillCard = await action(a.token, randomUUID(), { type: 'upgrade_skill', hero: 'eira', skill: 0 });
+    assert.deepEqual(firstSkillCard.body.profile.owned.eira.skillCardProgress, [1, 0, 0]);
+    assert.deepEqual(firstSkillCard.body.profile.owned.eira.sk, [0, 0, 0]);
     const upgraded = await action(a.token, randomUUID(), { type: 'upgrade_skill', hero: 'eira', skill: 0 });
-    assert.equal(upgraded.body.profile.gold, spin.body.profile.gold - 100);
+    assert.equal(upgraded.body.profile.gold, spin.body.profile.gold);
     assert.deepEqual(upgraded.body.profile.owned.eira.sk, [1, 0, 0]);
+    assert.deepEqual(upgraded.body.profile.cartasPersonajes, {});
     const laterRecovery = (await app.request(`/account-profile/actions/${spinId}`, null, a.token, 'GET')).body;
     assert.deepEqual(laterRecovery.result, spin.body.result);
     assert.equal(laterRecovery.revision, upgraded.body.revision);
@@ -595,17 +612,17 @@ test('el perfil de cuenta valida acciones, las aísla y evita repetirlas', async
     assert.deepEqual((await get(a.token)).body.profile.team, ['aodh', 'eira']);
     assert.equal((await get(b.token)).body.profile.gold, 300);
     assert.deepEqual((await get(b.token)).body.profile.team, ['eira', 'aodh']);
-    await action(a.token, randomUUID(), { type: 'equip_hero', team: 1, slot: 0, hero: 'garland' });
-    await action(a.token, randomUUID(), { type: 'equip_hero', team: 1, slot: 1, hero: 'halia' });
+    await action(a.token, randomUUID(), { type: 'equip_hero', team: 1, slot: 0, hero: 'eira' });
+    await action(a.token, randomUUID(), { type: 'equip_hero', team: 1, slot: 1, hero: 'aodh' });
     await action(a.token, randomUUID(), { type: 'activate_team', team: 1 });
     const swapId = randomUUID();
     await action(a.token, swapId, { type: 'swap_team' });
-    assert.deepEqual((await action(a.token, swapId, { type: 'swap_team' })).body.profile.team, ['halia', 'garland']);
+    assert.deepEqual((await action(a.token, swapId, { type: 'swap_team' })).body.profile.team, ['aodh', 'eira']);
     await action(a.token, randomUUID(), { type: 'set_field', field: 1 });
     await action(a.token, randomUUID(), { type: 'set_sound', value: false });
     await action(a.token, randomUUID(), { type: 'set_difficulty', value: 3 });
     const sameAccount = (await app.request('/name-login', { username: 'PerfilA' })).body;
-    assert.deepEqual((await get(sameAccount.token)).body.profile.team, ['halia', 'garland']);
+    assert.deepEqual((await get(sameAccount.token)).body.profile.team, ['aodh', 'eira']);
     assert.equal((await get(sameAccount.token)).body.profile.field, 1);
     assert.deepEqual(
       (({ sound, difficulty }) => ({ sound, difficulty }))((await get(sameAccount.token)).body.profile),
@@ -613,7 +630,7 @@ test('el perfil de cuenta valida acciones, las aísla y evita repetirlas', async
     );
     assert.deepEqual(
       (({ sound, difficulty }) => ({ sound, difficulty }))((await get(b.token)).body.profile),
-      { sound: true, difficulty: 2 }
+      { sound: true, difficulty: 1 }
     );
     app.db.recordMatch(randomUUID(), [a.user, b.user], 'win', 'normal', true);
     assert.equal((await get(a.token)).body.profile.wins, 1);
@@ -622,11 +639,195 @@ test('el perfil de cuenta valida acciones, las aísla y evita repetirlas', async
   } finally { await app.close(); }
 });
 
+function setTestGold(db, user, gold) {
+  const profile = db.accountProfile(user);
+  profile.gold = gold;
+  db.db.prepare('UPDATE account_profiles SET profile_json = ? WHERE user_id = ?').run(JSON.stringify(profile), user.id);
+  return profile;
+}
+
+test('saldos de desarrollo se restablecen sin perder compras y cada artículo descuenta su precio', async () => {
+  const app = await setup({ authoritativeProfiles: true, developmentBalances: true });
+  try {
+    const a = (await app.request('/name-login', { username: 'SaldoDesarrollo' })).body;
+    const action = (id, value) => app.request('/account-profile/actions', { id, action: value }, a.token);
+    const resetId = randomUUID(), reset = { type: 'development_balance' };
+    assert.equal((await app.request('/account-profile', null, a.token, 'GET')).body.developmentBalances, true);
+    const initial = await action(resetId, reset);
+    assert.deepEqual([initial.body.profile.gold, initial.body.profile.gems], [100000, 100000]);
+    let gold = 100000;
+    for (const category of ['Aros', 'Paisajes', 'Muebles', 'Personajes']) {
+      const piece = piezas.find(piece => piece.coleccion === 'Colección 1' && piece.categoria === category);
+      const purchase = await action(randomUUID(), { type: 'decor_buy', piece: piece.imagen });
+      assert.equal(purchase.status, 200);
+      gold -= obtenerPrecioPrueba(piece.imagen).cantidad;
+      assert.equal(purchase.body.profile.gold, gold);
+    }
+    const chest = await action(randomUUID(), { type: 'buy_chest', tier: 0 });
+    assert.equal(chest.status, 200);
+    assert.deepEqual([chest.body.profile.gold, chest.body.profile.gems], [gold, 90000]);
+    const replay = await action(resetId, reset);
+    assert.deepEqual([replay.body.profile.gold, replay.body.profile.gems], [gold, 90000]);
+    const restarted = await action(randomUUID(), reset);
+    assert.deepEqual([restarted.body.profile.gold, restarted.body.profile.gems], [100000, 100000]);
+    assert.deepEqual(restarted.body.profile.cartasPersonajes, chest.body.profile.cartasPersonajes);
+    assert.deepEqual(restarted.body.profile.decoracionPrueba, chest.body.profile.decoracionPrueba);
+    assert.deepEqual(restarted.body.profile.owned, chest.body.profile.owned);
+  } finally { await app.close(); }
+});
+
+test('saldos de desarrollo no se pueden solicitar cuando la opción está desactivada', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const a = (await app.request('/name-login', { username: 'SaldoNormal' })).body;
+    const result = await app.request('/account-profile/actions', { id: randomUUID(), action: { type: 'development_balance' } }, a.token);
+    assert.equal(result.status, 400);
+    assert.deepEqual([app.db.accountProfileSnapshot(a.user).profile.gold, app.db.accountProfileSnapshot(a.user).profile.gems], [300, 10]);
+  } finally { await app.close(); }
+});
+
+test('cofres cobran una vez, guardan las cartas de cuenta y recuperan el mismo resultado', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const a = (await app.request('/name-login', { username: 'CofresA' })).body;
+    const b = (await app.request('/name-login', { username: 'CofresB' })).body;
+    const profile = app.db.accountProfileSnapshot(a.user).profile;
+    const owned = structuredClone(profile.owned);
+    profile.gems = 20000;
+    delete profile.cartasPersonajes;
+    app.db.db.prepare('UPDATE account_profiles SET profile_json = ? WHERE user_id = ?').run(JSON.stringify(profile), a.user.id);
+    const id = randomUUID(), operation = { type: 'buy_chest', tier: 0 };
+    const action = (id, value) => app.request('/account-profile/actions', { id, action: value }, a.token);
+    const first = await action(id, operation);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.profile.gems, 10000);
+    assert.equal(first.body.result.cards.length, 20);
+    assert.equal(first.body.result.cards.filter(card => card.type === 'hero').length, 13);
+    assert.equal(first.body.profile.decoracionPrueba.piezas.length, 7);
+    const replay = await action(id, operation);
+    assert.equal(replay.body.replayed, true);
+    assert.deepEqual(replay.body.result, first.body.result);
+    assert.deepEqual(replay.body.profile, first.body.profile);
+    assert.equal((await action(id, { type: 'buy_chest', tier: 4 })).status, 409);
+    const second = await action(randomUUID(), operation);
+    assert.equal(second.status, 200);
+    assert.equal(second.body.profile.gems, 0);
+    const expectedOwned = structuredClone(owned), expectedCards = {};
+    for (const result of [first.body.result, second.body.result]) {
+      for (const card of result.cards.filter(card => card.type === 'hero')) {
+        if (expectedOwned[card.id]) expectedCards[card.id] = (expectedCards[card.id] ?? 0) + 1;
+        else expectedOwned[card.id] = { lvl: 1, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] };
+      }
+    }
+    assert.deepEqual(second.body.profile.cartasPersonajes, expectedCards);
+    assert.equal(second.body.profile.decoracionPrueba.piezas.length, 14);
+    assert.deepEqual(second.body.profile.owned, expectedOwned);
+    assert.equal((await action(randomUUID(), { type: 'buy_chest', tier: 4 })).status, 400);
+    assert.equal((await action(randomUUID(), { type: 'buy_chest', tier: 99 })).status, 400);
+    const saved = (await app.request('/account-profile', null, a.token, 'GET')).body.profile;
+    assert.deepEqual(saved, second.body.profile);
+    const recovered = await app.request(`/account-profile/actions/${id}`, null, a.token, 'GET');
+    assert.deepEqual(recovered.body.result, first.body.result);
+    assert.equal(recovered.body.profile.gems, 0);
+    assert.equal(app.db.accountProfileSnapshot(b.user).profile.gems, 10);
+    assert.deepEqual(app.db.accountProfileSnapshot(b.user).profile.cartasPersonajes, {});
+  } finally { await app.close(); }
+});
+
+test('la primera carta desbloquea al personaje y las cartas suben sus niveles y poderes', () => {
+  const profile = newAccountProfile('Cartas');
+  profile.gems = 2000;
+  applyAccountAction(profile, { type: 'buy_chest', tier: 4 }, undefined, () => 0);
+  assert.equal(profile.owned.guthrie.lvl, 1);
+  assert.equal(profile.cartasPersonajes.guthrie, undefined);
+  assert.equal(profile.cartasPersonajes.eira, 1);
+
+  const hero = profile.owned.eira;
+  for (const [level, cost] of [[2, 5], [3, 8], [4, 15], [5, 25]]) {
+    profile.cartasPersonajes.eira = cost;
+    for (let i = 0; i < cost; i++) applyAccountAction(profile, { type: 'upgrade_hero', hero: 'eira' });
+    assert.equal(hero.lvl, level);
+    assert.equal(hero.cardProgress, 0);
+    assert.equal(profile.cartasPersonajes.eira, undefined);
+  }
+  assert.throws(() => applyAccountAction(profile, { type: 'upgrade_hero', hero: 'eira' }), /nivel máximo/);
+
+  for (const [level, cost] of [[1, 2], [2, 5], [3, 10], [4, 12], [5, 15]]) {
+    profile.cartasPersonajes.eira = cost;
+    for (let i = 0; i < cost; i++) applyAccountAction(profile, { type: 'upgrade_skill', hero: 'eira', skill: 0 });
+    assert.equal(hero.sk[0], level);
+    assert.equal(hero.skillCardProgress[0], 0);
+    assert.equal(profile.cartasPersonajes.eira, undefined);
+  }
+  assert.throws(() => applyAccountAction(profile, { type: 'upgrade_skill', hero: 'eira', skill: 0 }), /mejorar/);
+});
+
+test('toda la economía usa el mismo oro y gemas de la cuenta, también en Perfil y Clan', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  const piece = { nombre: 'Economía', categoria: 'Muebles', imagen: 'economia-clan.webp', descripcion: '', coleccion: 'Prueba' };
+  piezasClan.push(piece);
+  try {
+    const a = (await app.request('/name-login', { username: 'EconomiaA' })).body;
+    const b = (await app.request('/name-login', { username: 'EconomiaB' })).body;
+    const initial = setTestGold(app.db, a.user, 10000);
+    const profile = app.db.accountProfile(a.user);
+    profile.cartasPersonajes = { eira: 2 };
+    app.db.db.prepare('UPDATE account_profiles SET profile_json = ? WHERE user_id = ?').run(JSON.stringify(profile), a.user.id);
+    let gold = initial.gold, gems = initial.gems;
+    const check = () => {
+      const profile = app.db.accountProfileSnapshot(a.user).profile;
+      assert.equal(profile.gold, gold);
+      assert.equal(profile.gems, gems);
+      assert.deepEqual(profile.decoracionPrueba.saldos, initial.decoracionPrueba.saldos);
+    };
+    const action = value => app.db.accountProfileAction(a.user, randomUUID(), value);
+    action({ type: 'daily_offer' });
+    gold += 150; gems += 2;
+    check();
+    action({ type: 'exchange_gems', pack: 0 });
+    gold += 300; gems -= 5;
+    check();
+    for (let i = 0; i < 2; i++) {
+      const { result } = action({ type: 'tavern_spin' });
+      gold += result.gold; gems += result.gems - (i === 1 ? 3 : 0);
+      check();
+    }
+    const id = randomUUID(), now = Date.now(), day = Math.floor(now / 86400000);
+    app.db.recordMatch(id, [a.user, b.user], 'win', 'normal', true, {
+      field: 0, finishedAt: now, sides: [a, b].map(() => ({
+        heroIds: ['eira', 'aodh'], telemetry: { day, combos: 3, casts: 5, bestCombo: 8 },
+      })),
+    });
+    gold += app.db.match(id, a.user.id).rewards.gold;
+    check();
+    action({ type: 'claim_task', task: 2 });
+    gold += 200; gems += 2;
+    check();
+    action({ type: 'upgrade_skill', hero: 'eira', skill: 0 });
+    check();
+    const personal = piezas[0].imagen;
+    action({ type: 'decor_buy', piece: personal });
+    gold -= obtenerPrecioPrueba(personal).cantidad;
+    check();
+    const clan = app.db.createClan(a.user.id, 'Economía unida', '');
+    assert.equal(app.db.clanDecorationAction(a.user, clan.id, randomUUID(), 0, { type: 'buy', piece: piece.imagen }).id, clan.id);
+    gold -= obtenerPrecioPrueba(piece.imagen, piezasClan).cantidad;
+    check();
+    assert.deepEqual(app.db.accountProfile(a.user).decoracionPrueba.piezas, [personal]);
+    assert.deepEqual(app.db.clanDecoration(clan.id).piezas, [piece.imagen]);
+  } finally {
+    piezasClan.splice(piezasClan.indexOf(piece), 1);
+    await app.close();
+  }
+});
+
 test('la decoración se guarda por cuenta y valida compras y modificaciones', async () => {
   const app = await setup({ authoritativeProfiles: true });
   try {
     const a = (await app.request('/name-login', { username: 'DecorA' })).body;
     const b = (await app.request('/name-login', { username: 'DecorB' })).body;
+    const initial = setTestGold(app.db, a.user, 10000);
+    setTestGold(app.db, b.user, 0);
     const action = (token, operation, id = randomUUID()) =>
       app.request('/account-profile/actions', { id, action: operation }, token);
     const get = async token => (await app.request('/account-profile', null, token, 'GET')).body.profile.decoracionPrueba;
@@ -636,10 +837,22 @@ test('la decoración se guarda por cuenta y valida compras y modificaciones', as
     const id = randomUUID(), buy = { type: 'decor_buy', piece: landscape };
     const first = await action(a.token, buy, id);
     assert.equal(first.status, 200);
-    assert.equal(first.body.profile.decoracionPrueba.saldos[price.moneda], 1000000 - price.cantidad);
+    assert.equal(first.body.profile.gold, initial.gold - price.cantidad);
+    assert.equal(first.body.profile.gems, initial.gems);
+    assert.deepEqual(first.body.profile.decoracionPrueba.saldos, initial.decoracionPrueba.saldos);
     const replay = await action(a.token, buy, id);
     assert.deepEqual(replay.body.profile.decoracionPrueba, first.body.profile.decoracionPrueba);
-    assert.equal((await action(a.token, buy)).status, 400);
+    assert.equal(replay.body.profile.gold, first.body.profile.gold);
+    const insufficient = await action(b.token, buy);
+    assert.equal(insufficient.status, 400);
+    assert.match(insufficient.body.error, /Oro insuficiente/);
+    assert.equal(app.db.accountProfile(b.user).gold, 0);
+    for (const count of [2, 3]) {
+      const next = await action(a.token, buy);
+      assert.equal(next.status, 200);
+      assert.equal(next.body.profile.gold, initial.gold - count * price.cantidad);
+      assert.deepEqual(next.body.profile.decoracionPrueba.piezas, Array(count).fill(landscape));
+    }
     assert.equal((await action(b.token, { type: 'decor_use', piece: landscape, unit: 1 })).status, 400);
     assert.deepEqual((await get(b.token)).piezas, []);
     assert.equal((await action(a.token, { type: 'decor_use', piece: landscape, unit: 1 })).status, 200);
@@ -648,14 +861,68 @@ test('la decoración se guarda por cuenta y valida compras y modificaciones', as
     const object = { piezaId: furniture, unidad: 1, x: 0.3, y: 0.8, ancho: 0.5, bloqueado: true };
     assert.equal((await action(a.token, { type: 'decor_update', object })).status, 200);
     assert.equal((await action(a.token, { type: 'decor_update', object: { ...object, x: 0.9 } })).status, 400);
-    assert.equal((await action(a.token, { type: 'decor_remove', piece: furniture, unit: 1 })).status, 400);
     const anotherSession = (await app.request('/name-login', { username: 'DecorA' })).body;
     const saved = await get(anotherSession.token);
+    assert.equal(saved.piezas.filter(piece => piece === landscape).length, 3);
     assert.equal(saved.decoracion.paisaje, landscape);
     assert.deepEqual(saved.decoracion.objetos, [object]);
-    assert.equal((await action(a.token, { type: 'decor_update', object: { ...object, bloqueado: false } })).status, 200);
     assert.equal((await action(a.token, { type: 'decor_remove', piece: furniture, unit: 1 })).status, 200);
     assert.deepEqual((await get(anotherSession.token)).decoracion.objetos, []);
+  } finally { await app.close(); }
+});
+
+test('colección 1 cobra los precios fijos de Perfil y Clan y guarda sus escudos', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const { user } = (await app.request('/name-login', { username: 'ColeccionUno' })).body;
+    const initial = setTestGold(app.db, user, 10000), personal = [];
+    let gold = initial.gold;
+    for (const [category, price] of [['Aros', 1000], ['Paisajes', 2000], ['Muebles', 1300], ['Personajes', 2000]]) {
+      const piece = piezas.find(p => p.coleccion === 'Colección 1' && p.categoria === category);
+      assert.ok(piece);
+      assert.equal(app.db.accountProfileAction(user, randomUUID(), { type: 'decor_buy', piece: piece.imagen }).error, undefined);
+      gold -= price;
+      assert.equal(app.db.accountProfile(user).gold, gold);
+      assert.equal(app.db.accountProfileAction(user, randomUUID(), { type: 'decor_use', piece: piece.imagen, unit: 1 }).error, undefined);
+      personal.push(piece.imagen);
+    }
+    const clan = app.db.createClan(user.id, 'Colección Uno', ''), shield = piezasClan.find(p => p.categoria === 'Escudos');
+    assert.ok(shield);
+    setTestGold(app.db, user, 499);
+    assert.match(app.db.clanDecorationAction(user, clan.id, randomUUID(), 0, { type: 'buy', piece: shield.imagen }).error, /Oro insuficiente/);
+    assert.equal(app.db.accountProfile(user).gold, 499);
+    assert.deepEqual(app.db.clanDecoration(clan.id).piezas, []);
+    setTestGold(app.db, user, 10000);
+    gold = 10000;
+    let revision = 0;
+    const shared = [];
+    for (const [category, price] of [['Escudos', 500], ['Paisajes', 2000], ['Muebles', 1300], ['Personajes', 2000]]) {
+      const piece = piezasClan.find(p => p.coleccion === 'Colección 1' && p.categoria === category);
+      assert.ok(piece);
+      assert.equal(app.db.clanDecorationAction(user, clan.id, randomUUID(), revision++, { type: 'buy', piece: piece.imagen }).id, clan.id);
+      gold -= price;
+      assert.equal(app.db.accountProfile(user).gold, gold);
+      assert.equal(app.db.clanDecorationAction(user, clan.id, randomUUID(), revision++, { type: 'use', piece: piece.imagen, unit: 1 }).id, clan.id);
+      shared.push(piece.imagen);
+    }
+    assert.deepEqual(app.db.accountProfile(user).decoracionPrueba.piezas, personal);
+    assert.deepEqual(app.db.clanDecoration(clan.id).piezas, shared);
+    assert.equal(app.db.clanDecoration(clan.id).decoracion.escudo, shield.imagen);
+    assert.ok(app.db.clanDecoration(clan.id).decoracion.objetos.every(object => object.piezaId !== shield.imagen));
+    assert.equal(app.db.accountProfile(user).clanShield, shield.imagen);
+    const legacy = app.db.clanDecoration(clan.id);
+    delete legacy.decoracion.escudo;
+    legacy.decoracion.objetos.push({ piezaId: shield.imagen, unidad: 1, x: 0.5, y: 0.5, ancho: 0.3, bloqueado: true });
+    app.db.db.prepare('UPDATE clan_decorations SET state_json = ? WHERE clan_id = ?').run(JSON.stringify(legacy), clan.id);
+    const migrated = app.db.clanDecoration(clan.id);
+    assert.equal(migrated.decoracion.escudo, shield.imagen);
+    assert.equal(migrated.revision, revision);
+    assert.ok(migrated.decoracion.objetos.every(object => object.piezaId !== shield.imagen));
+    assert.deepEqual(JSON.parse(app.db.db.prepare('SELECT state_json FROM clan_decorations WHERE clan_id = ?').get(clan.id).state_json), migrated);
+    assert.equal(app.db.accountProfile(user).gems, initial.gems);
+    assert.throws(() => app.db.accountProfileAction(user, randomUUID(), { type: 'decor_buy', piece: shield.imagen }), /pieza/);
+    assert.ok(app.db.clanDecorationAction(user, clan.id, randomUUID(), revision, { type: 'buy', piece: personal[0] }).error);
+    assert.equal(app.db.accountProfile(user).gold, gold);
   } finally { await app.close(); }
 });
 
@@ -665,14 +932,17 @@ test('la decoración persiste al cerrar y reabrir la base de datos', async () =>
   try {
     db.init();
     const user = await db.loginByName('DecorPersistente');
+    const initial = setTestGold(db, user, 10000);
     const piece = piezas.find(p => p.categoria === 'Aros').imagen;
-    db.accountProfileAction(user, randomUUID(), { type: 'decor_buy', piece });
+    const result = db.accountProfileAction(user, randomUUID(), { type: 'decor_buy', piece });
+    assert.equal(result.error, undefined);
     db.accountProfileAction(user, randomUUID(), { type: 'decor_use', piece, unit: 1 });
     const saved = db.accountProfile(user).decoracionPrueba;
     db.close(); db = null;
     db = new Database(path, testDatabaseKey);
     db.init();
     assert.deepEqual(db.accountProfile(user).decoracionPrueba, saved);
+    assert.equal(db.accountProfile(user).gold, initial.gold - obtenerPrecioPrueba(piece).cantidad);
   } finally {
     if (db) db.close();
     unlinkSync(path);
@@ -868,14 +1138,14 @@ test('las recompensas de Combate se guardan por cuenta, son atómicas e idempote
     const aReward = app.db.match(id, a.user.id).rewards;
     const bReward = app.db.match(id, b.user.id).rewards;
     assert.ok(aReward.gold >= 70 && aReward.gold <= 100);
-    assert.deepEqual([aReward.xp, aReward.heroXp], [50, 40]);
-    assert.deepEqual([bReward.gold, bReward.xp, bReward.heroXp], [20, 15, 15]);
+    assert.deepEqual([aReward.xp, aReward.heroXp], [50, 0]);
+    assert.deepEqual([bReward.gold, bReward.xp, bReward.heroXp], [20, 15, 0]);
     const winner = app.db.accountProfile(a.user), loser = app.db.accountProfile(b.user);
     assert.equal(winner.gold, 300 + aReward.gold);
     assert.equal(winner.wins, 1);
     assert.deepEqual(winner.tasks.prog, [1, 3, 5]);
     assert.equal(winner.bestCombo, 8);
-    assert.equal(winner.owned.eira.xp, 40);
+    assert.equal(winner.owned.eira.xp, 0);
     assert.equal(app.db.accountProfileSnapshot(a.user).revision, 1);
     assert.equal(app.db.accountProfileSnapshot(b.user).revision, 1);
     assert.equal(loser.losses, 1);
@@ -900,22 +1170,22 @@ test('las recompensas de Combate se guardan por cuenta, son atómicas e idempote
   } finally { await app.close(); }
 });
 
-test('las recompensas respetan empates, subidas de nivel y el límite de héroes', () => {
+test('las recompensas suben el nivel del jugador sin subir los personajes', () => {
   const profile = newAccountProfile('Niveles');
   profile.xp = 100;
-  profile.owned.eira = { lvl: 10, xp: 49, sk: [0, 0, 0] };
-  profile.owned.aodh = { lvl: 9, xp: 310, sk: [0, 0, 0] };
+  profile.owned.eira = { lvl: 5, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] };
+  profile.owned.aodh = { lvl: 4, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] };
   profile.tasks = { day: 199, prog: [1, 3, 5], claimed: [true, true, true] };
   const rewards = grantCombatRewards(profile, 'draw', 1, ['eira', 'aodh'],
     { day: 199, combos: 3, casts: 5, bestCombo: 3 }, 200 * 86400000, () => 0);
-  assert.deepEqual([rewards.gold, rewards.xp, rewards.heroXp], [46, 30, 25]);
+  assert.deepEqual([rewards.gold, rewards.xp, rewards.heroXp], [46, 30, 0]);
   assert.equal(rewards.levelUp, true);
-  assert.deepEqual(rewards.heroUps, ['aodh']);
+  assert.deepEqual(rewards.heroUps, []);
   assert.equal(profile.lvl, 2);
   assert.equal(profile.xp, 10);
-  assert.equal(profile.owned.eira.xp, 49);
-  assert.equal(profile.owned.aodh.lvl, 10);
-  assert.equal(profile.owned.aodh.xp, 15);
+  assert.equal(profile.owned.eira.xp, 0);
+  assert.equal(profile.owned.aodh.lvl, 4);
+  assert.equal(profile.owned.aodh.xp, 0);
   assert.deepEqual(profile.tasks, { day: 200, prog: [0, 0, 0], claimed: [false, false, false] });
 });
 
@@ -931,7 +1201,7 @@ test('las recompensas atrasadas no eliminan las tareas de un día posterior', ()
 
 test('Combate acumula combos y poderes del motor aunque los estados ya se hayan enviado', async () => {
   let saved;
-  const games = new Games({ recordMatch: (...args) => { saved = args; } }, { authoritativeProfiles: true });
+  const games = new Games({ ...emptyBattleIdentityDb, recordMatch: (...args) => { saved = args; } }, { authoritativeProfiles: true });
   clearInterval(games.timer);
   const players = [{ id: 'a', username: 'A' }, { id: 'b', username: 'B' }];
   const cfg = name => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState('eira'), makeHeroState('aodh')] });
@@ -968,12 +1238,17 @@ test('Combate con perfiles autoritativos ignora los héroes y niveles enviados p
       const account = (await app.request('/name-login', { username })).body;
       assert.equal(account.progressSync, true);
       accounts.push(account);
+      const profile = app.db.accountProfile(account.user);
+      profile.cartasPersonajes = { aodh: 2 };
+      app.db.db.prepare('UPDATE account_profiles SET profile_json = ? WHERE user_id = ?').run(JSON.stringify(profile), account.user.id);
       const equip = await app.request('/account-profile/actions',
-        { id: randomUUID(), action: { type: 'equip_hero', team: 0, slot: 1, hero: 'guthrie' } }, account.token);
+        { id: randomUUID(), action: { type: 'equip_hero', team: 0, slot: 1, hero: 'aodh' } }, account.token);
       assert.equal(equip.status, 200);
       const upgrade = await app.request('/account-profile/actions',
-        { id: randomUUID(), action: { type: 'upgrade_skill', hero: 'guthrie', skill: 0 } }, account.token);
+        { id: randomUUID(), action: { type: 'upgrade_skill', hero: 'aodh', skill: 0 } }, account.token);
       assert.equal(upgrade.status, 200);
+      await app.request('/account-profile/actions',
+        { id: randomUUID(), action: { type: 'upgrade_skill', hero: 'aodh', skill: 0 } }, account.token);
       clients.push(await app.connect(account.token));
     }
     const created = [];
@@ -997,7 +1272,7 @@ test('Combate con perfiles autoritativos ignora los héroes y niveles enviados p
     const state = await clients[loser].wait('battle.state', value => value.id === id && value.phase === 'play');
     assert.equal(created[0].message.field, 0);
     for (const side of state.sides) assert.deepEqual(side.heroes, [
-      { id: 'eira', lvl: 1, sk: [0, 0, 0] }, { id: 'guthrie', lvl: 1, sk: [1, 0, 0] }
+      { id: 'eira', lvl: 1, sk: [0, 0, 0] }, { id: 'aodh', lvl: 1, sk: [1, 0, 0] }
     ]);
     clients[loser].send({ type: 'battle.action', id, action: { type: 'forfeit' } });
     await clients[loser].wait('battle.finished', value => value.id === id);
@@ -1005,7 +1280,7 @@ test('Combate con perfiles autoritativos ignora los héroes y niveles enviados p
     const loserProfile = (await app.request('/account-profile', null, accounts[loser].token, 'GET')).body.profile;
     assert.equal(winnerProfile.wins, 1);
     assert.equal(winnerProfile.xp, 50);
-    assert.equal(winnerProfile.owned.guthrie.xp, 40);
+    assert.equal(winnerProfile.owned.aodh.xp, 0);
     assert.equal(winnerProfile.owned.aodh.xp, 0);
     assert.equal(loserProfile.losses, 1);
     assert.equal(loserProfile.xp, 15);
@@ -1017,9 +1292,9 @@ test('los duelos y la sala de equipos usan selecciones del servidor cuando el pe
   const users = ['A', 'B'].map(id => ({ id, username: id }));
   const profiles = new Map(users.map(user => [user.id, newAccountProfile(user.username)]));
   const first = profiles.get('A'), second = profiles.get('B');
-  first.team[1] = 'garland'; first.owned.garland.lvl = 4; first.owned.garland.sk[0] = 2; first.field = 2;
-  second.team[0] = 'halia'; second.owned.halia.lvl = 3; second.owned.halia.sk[1] = 1;
-  const games = new Games({ accountProfile: user => profiles.get(user.id) }, { authoritativeProfiles: true });
+  first.team[1] = 'garland'; first.owned.garland = { lvl: 4, xp: 0, sk: [2, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] }; first.field = 2;
+  second.team[0] = 'halia'; second.owned.halia = { lvl: 3, xp: 0, sk: [0, 1, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] };
+  const games = new Games({ ...emptyBattleIdentityDb, accountProfile: user => profiles.get(user.id) }, { authoritativeProfiles: true });
   clearInterval(games.timer);
   const sockets = users.map(() => ({ readyState: 1, bufferedAmount: 0, send() {}, terminate() {} }));
   users.forEach((user, i) => games.connections.set(user.id, { user, socket: sockets[i], available: true, mode: 'solo' }));
@@ -1596,6 +1871,123 @@ test('rechazar una invitación y desconectarse antes del duelo libera y avisa al
   } finally { await app.close(); }
 });
 
+test('biblioteca de clan: compras compartidas, permisos, concurrencia y disolución', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  const furniture = { nombre: 'Adorno de prueba', categoria: 'Muebles', imagen: 'clan-test-adorno.webp', descripcion: '', coleccion: 'Prueba' };
+  const background = { ...furniture, categoria: 'Paisajes', imagen: 'clan-test-fondo.webp' };
+  piezasClan.push(furniture, background);
+  try {
+    const accounts = [];
+    for (const username of ['LiderClan', 'CompradorClan', 'OtroClan']) accounts.push((await app.request('/name-login', { username })).body);
+    const [leader, buyer, outsider] = accounts.map(a => a.user);
+    const first = await app.connect(accounts[0].token), second = await app.connect(accounts[1].token);
+    first.send({ type: 'clan.create', name: 'Biblioteca Unida' });
+    const clan = (await first.wait('clan.info', m => m.clan)).clan;
+    const id = clan.id;
+    assert.deepEqual(clan.decoration, { revision: 0, piezas: [], decoracion: { objetos: [] } });
+    second.send({ type: 'clan.join', id });
+    await second.wait('clan.info', m => m.clan?.members.length === 2);
+    const action = (user, revision, value, actionId = randomUUID()) => app.db.clanDecorationAction(user, id, actionId, revision, value);
+    const price = obtenerPrecioPrueba(furniture.imagen, piezasClan);
+    setTestGold(app.db, buyer, price.cantidad - 1);
+    const insufficient = action(buyer, 0, { type: 'buy', piece: furniture.imagen });
+    assert.match(insufficient.error, /Oro insuficiente/);
+    assert.deepEqual(app.db.clanDecoration(id), clan.decoration);
+    assert.equal(app.db.accountProfile(buyer).gold, price.cantidad - 1);
+    const initial = setTestGold(app.db, buyer, 10000);
+    const buyId = randomUUID(), buy = { type: 'buy', piece: furniture.imagen };
+    second.send({ type: 'clan.decorate', id, actionId: buyId, revision: 0, action: buy });
+    await second.wait('clan.action', m => m.actionId === buyId && !m.error);
+    await first.wait('clan.info', m => m.clan?.decoration.revision === 1);
+    assert.equal(app.db.accountProfile(buyer).gold, initial.gold - price.cantidad);
+    assert.equal(app.db.accountProfile(buyer).gems, initial.gems);
+    assert.deepEqual(app.db.accountProfile(buyer).decoracionPrueba.saldos, initial.decoracionPrueba.saldos);
+    assert.deepEqual(app.db.accountProfile(buyer).decoracionPrueba.piezas, []);
+    assert.deepEqual(app.db.clanDecoration(id).piezas, [furniture.imagen]);
+    assert.equal(action(buyer, 0, buy, buyId).id, id);
+    assert.equal(app.db.accountProfile(buyer).gold, initial.gold - price.cantidad);
+    assert.match(action(buyer, 1, { type: 'buy', piece: background.imagen }, buyId).error, /Identificador/);
+    assert.match(action(outsider, 1, buy).error, /perteneces/);
+    assert.match(action(buyer, 1, { type: 'use', piece: furniture.imagen, unit: 1 }).error, /sublíderes/);
+    assert.match(action(leader, 1, { type: 'buy', piece: piezas[0].imagen }).error, /Artículo de clan/);
+    assert.match(app.db.setClanSubleader(buyer.id, leader.username, true).error, /Solo el líder/);
+    first.send({ type: 'clan.subleader', username: buyer.username, enabled: true });
+    await second.wait('clan.info', m => m.clan?.members.some(x => x.username === buyer.username && x.subleader));
+    assert.equal(action(buyer, 1, { type: 'use', piece: furniture.imagen, unit: 1 }).id, id);
+    const object = { ...app.db.clanDecoration(id).decoracion.objetos[0], x: 0.2, y: 0.8, ancho: 0.6 };
+    assert.equal(action(buyer, 2, { type: 'update', object }).id, id);
+    assert.deepEqual(app.db.clanDecoration(id).decoracion.objetos[0], object);
+    assert.match(action(leader, 2, { type: 'update', object: { ...object, x: 0.9 } }).error, /cambió/);
+    assert.equal(action(leader, 3, { type: 'update', object: { ...object, bloqueado: true } }).id, id);
+    assert.match(action(buyer, 4, { type: 'update', object: { ...object, bloqueado: true, ancho: 1 } }).error, /posición/);
+    assert.equal(action(buyer, 4, { type: 'buy', piece: background.imagen }).id, id);
+    const balance = app.db.accountProfile(buyer).gold;
+    const backgroundPrice = obtenerPrecioPrueba(background.imagen, piezasClan).cantidad;
+    for (const revision of [5, 6]) {
+      assert.equal(action(buyer, revision, { type: 'buy', piece: background.imagen }).id, id);
+      assert.equal(app.db.accountProfile(buyer).gold, balance - (revision - 4) * backgroundPrice);
+    }
+    assert.equal(app.db.clanDecoration(id).piezas.filter(piece => piece === background.imagen).length, 3);
+    assert.equal(action(leader, 7, { type: 'use', piece: background.imagen, unit: 1 }).id, id);
+    assert.equal(app.db.clanDecoration(id).decoracion.paisaje, background.imagen);
+    app.db.init();
+    assert.equal(app.db.clanDecoration(id).revision, 8);
+    assert.equal(action(leader, 8, { type: 'clear_background' }).id, id);
+    assert.equal(app.db.clanDecoration(id).decoracion.paisaje, undefined);
+    app.db.setClanSubleader(leader.id, buyer.username, false);
+    assert.match(action(buyer, 9, { type: 'clear_background' }).error, /sublíderes/);
+    assert.match(app.db.dissolveClan(buyer.id).error, /Solo el líder/);
+    app.db.leaveClan(buyer.id);
+    assert.equal(app.db.clanDecoration(id).piezas.length, 4);
+    assert.match(action(buyer, 9, buy).error, /perteneces/);
+    assert.equal(app.db.dissolveClan(leader.id).members.length, 1);
+    assert.equal(app.db.db.prepare('SELECT COUNT(*) AS n FROM clan_decorations').get().n, 0);
+    assert.equal(app.db.db.prepare('SELECT COUNT(*) AS n FROM clan_decoration_actions').get().n, 0);
+    assert.equal(app.db.clanOf(leader.id), null);
+    const newClan = app.db.createClan(leader.id, 'Nuevo Clan', '');
+    assert.deepEqual(app.db.clanDecoration(newClan.id).piezas, []);
+  } finally {
+    piezasClan.splice(piezasClan.indexOf(furniture), 2);
+    await app.close();
+  }
+});
+
+test('las piezas y sublíderes del clan sobreviven a reabrir SQLite y se borran al quedar vacío', async () => {
+  const path = join(tmpdir(), `alondra-clan-${randomUUID()}.sqlite`), key = 'c'.repeat(64);
+  const piece = { nombre: 'Prueba', categoria: 'Muebles', imagen: 'persistencia-clan.webp', descripcion: '', coleccion: 'Prueba' };
+  piezasClan.push(piece);
+  let db;
+  try {
+    db = new Database(path, key);
+    db.init();
+    const leader = await db.loginByName('PersistLider'), buyer = await db.loginByName('PersistMiembro');
+    const { id } = db.createClan(leader.id, 'Persistencia', '');
+    db.joinClan(buyer.id, id, 30);
+    db.setClanSubleader(leader.id, buyer.username, true);
+    const initial = setTestGold(db, buyer, 10000);
+    const actionId = randomUUID(), action = { type: 'buy', piece: piece.imagen };
+    assert.equal(db.clanDecorationAction(buyer, id, actionId, 0, action).id, id);
+    const snapshot = db.clanDecoration(id), balance = db.accountProfile(buyer).gold;
+    assert.equal(balance, initial.gold - obtenerPrecioPrueba(piece.imagen, piezasClan).cantidad);
+    db.close();
+    db = new Database(path, key);
+    db.init();
+    assert.deepEqual(db.clanDecoration(id), snapshot);
+    assert.equal(db.clanMembers(id).find(m => m.id === buyer.id).subleader, 1);
+    assert.equal(db.clanDecorationAction(buyer, id, actionId, 0, action).id, id);
+    assert.equal(db.accountProfile(buyer).gold, balance);
+    db.leaveClan(leader.id);
+    assert.equal(db.clanOf(buyer.id).leader_id, buyer.id);
+    db.leaveClan(buyer.id);
+    assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM clan_decorations').get().n, 0);
+    assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM clan_subleaders').get().n, 0);
+  } finally {
+    db?.close();
+    piezasClan.splice(piezasClan.indexOf(piece), 1);
+    if (existsSync(path)) unlinkSync(path);
+  }
+});
+
 test('clanes y chat: crear, unirse, chat general y de clan, salir y lobby.leave', async () => {
   const app = await setup();
   try {
@@ -1610,7 +2002,7 @@ test('clanes y chat: crear, unirse, chat general y de clan, salir y lobby.leave'
     first.send({ type: 'clan.create', name: 'Los Halcones', description: 'Clan de prueba' });
     const created = (await first.wait('clan.info', m => m.clan)).clan;
     assert.equal(created.name, 'Los Halcones');
-    assert.deepEqual(created.members, [{ username: 'ClanA', leader: true, online: true }]);
+    assert.deepEqual(created.members, [{ username: 'ClanA', leader: true, subleader: false, online: true }]);
     second.send({ type: 'clan.create', name: 'los halcones' });
     assert.match((await second.wait('social.error')).message, /Ya existe/);
     second.send({ type: 'clan.list', query: 'halc' });

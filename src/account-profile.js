@@ -1,11 +1,14 @@
 import { randomInt } from 'node:crypto';
-import { FIELDS, HEROES, HERO_BY_ID } from '../build/data.js';
+import { comprarCofre } from '../build/cofres.js';
+import { FIELDS, HEROES } from '../build/data.js';
 import { actualizarObjetoPrueba, comprarPiezaPrueba, crearEstadoComprasPrueba, DecoracionError,
   quitarObjetoPrueba, usarPiezaPrueba } from '../build/compras-prueba.js';
 
 const DAY = 86400000;
-const MAX_HERO_LEVEL = 10;
+const MAX_HERO_LEVEL = 5;
 const MAX_SKILL_LEVEL = 5;
+const HERO_LEVEL_CARD_COSTS = [0, 5, 8, 15, 25];
+const SKILL_CARD_COSTS = [2, 5, 10, 12, 15];
 const TASK_GOALS = [1, 3, 5];
 const TASK_REWARDS = [{ gold: 120, gems: 0 }, { gold: 150, gems: 1 }, { gold: 200, gems: 2 }];
 
@@ -18,11 +21,12 @@ export function newAccountProfile(username) {
   return {
     v: 1, name: username, photo: null, lvl: 1, xp: 0, gold: 300, gems: 10,
     wins: 0, losses: 0, draws: 0, bestCombo: 0,
-    owned: Object.fromEntries(HEROES.map(hero => [hero.id, { lvl: 1, xp: 0, sk: [0, 0, 0] }])),
+    owned: Object.fromEntries(HEROES.filter(hero => hero.start).map(hero =>
+      [hero.id, { lvl: 1, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] }])),
     team: teams[0], teams, activeTeam: 0, tutorialDone: false, sound: true,
-    lastDaily: 0, lastSpin: 0, clan: 'Sin clan', difficulty: 2,
+    lastDaily: 0, lastSpin: 0, clan: 'Sin clan', difficulty: 1,
     tasks: { day: 0, prog: [0, 0, 0], claimed: [false, false, false] }, field: 0,
-    decoracionPrueba: crearEstadoComprasPrueba(),
+    decoracionPrueba: crearEstadoComprasPrueba(), cartasPersonajes: {},
   };
 }
 
@@ -35,11 +39,37 @@ function index(value, limit, label) {
   return value;
 }
 
-export function applyAccountAction(profile, action, now = Date.now(), random = randomInt) {
+export function normalizeAccountHeroProgress(profile) {
+  for (const hero of Object.values(profile.owned)) {
+    hero.lvl = Math.min(MAX_HERO_LEVEL, Math.max(1, hero.lvl));
+    hero.xp = 0;
+    hero.sk = hero.sk.map(level => Math.min(level, hero.lvl, MAX_SKILL_LEVEL));
+    hero.cardProgress = hero.lvl >= MAX_HERO_LEVEL ? 0 :
+      Math.min(hero.cardProgress ?? 0, HERO_LEVEL_CARD_COSTS[hero.lvl] - 1);
+    hero.skillCardProgress = Array.from({ length: 3 }, (_, i) =>
+      Math.min(hero.skillCardProgress?.[i] ?? 0, Math.max(0, SKILL_CARD_COSTS[hero.sk[i]] - 1)));
+  }
+  return profile;
+}
+
+function spendCharacterCard(profile, id) {
+  const count = profile.cartasPersonajes?.[id] ?? 0;
+  if (count < 1) invalid('No tienes cartas de este personaje');
+  if (count === 1) delete profile.cartasPersonajes[id];
+  else profile.cartasPersonajes[id] = count - 1;
+}
+
+export function applyAccountAction(profile, action, now = Date.now(), random = randomInt, developmentBalances = false) {
   if (!action || typeof action !== 'object' || Array.isArray(action) || typeof action.type !== 'string') {
     invalid('Acción de cuenta inválida');
   }
   switch (action.type) {
+    case 'development_balance':
+      if (!developmentBalances) invalid('Los saldos de desarrollo están desactivados');
+      profile.gold = 100000; profile.gems = 100000;
+      break;
+    case 'buy_chest':
+      return comprarCofre(profile, action.tier, random);
     case 'activate_team': {
       profile.activeTeam = index(action.team, 3, 'Equipo');
       profile.team = profile.teams[profile.activeTeam];
@@ -73,19 +103,28 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
       const hero = typeof action.hero === 'string' && Object.hasOwn(profile.owned, action.hero) ? profile.owned[action.hero] : null;
       const skill = index(action.skill, 3, 'Poder');
       if (!hero) invalid('Personaje no disponible');
-      const level = hero.sk[skill], cost = 100 * (level + 1) ** 2;
+      const level = hero.sk[skill];
       if (level >= MAX_SKILL_LEVEL || level >= hero.lvl) invalid('Poder no disponible para mejorar');
-      if (profile.gold < cost) invalid('Oro insuficiente');
-      profile.gold -= cost;
-      hero.sk[skill]++;
+      spendCharacterCard(profile, action.hero);
+      hero.skillCardProgress ??= [0, 0, 0];
+      hero.skillCardProgress[skill]++;
+      if (hero.skillCardProgress[skill] >= SKILL_CARD_COSTS[level]) {
+        hero.sk[skill]++;
+        hero.skillCardProgress[skill] = 0;
+      }
       break;
     }
-    case 'buy_hero': {
-      const hero = typeof action.hero === 'string' && Object.hasOwn(HERO_BY_ID, action.hero) ? HERO_BY_ID[action.hero] : null;
-      if (!hero || Object.hasOwn(profile.owned, action.hero)) invalid('Personaje no disponible');
-      if (profile.gold < hero.cost) invalid('Oro insuficiente');
-      profile.gold -= hero.cost;
-      profile.owned[hero.id] = { lvl: 1, xp: 0, sk: [0, 0, 0] };
+    case 'upgrade_hero': {
+      const hero = typeof action.hero === 'string' && Object.hasOwn(profile.owned, action.hero) ? profile.owned[action.hero] : null;
+      if (!hero) invalid('Personaje no disponible');
+      if (hero.lvl >= MAX_HERO_LEVEL) invalid('El personaje ya alcanzó el nivel máximo');
+      spendCharacterCard(profile, action.hero);
+      hero.cardProgress = (hero.cardProgress ?? 0) + 1;
+      if (hero.cardProgress >= HERO_LEVEL_CARD_COSTS[hero.lvl]) {
+        hero.lvl++;
+        hero.xp = 0;
+        hero.cardProgress = 0;
+      }
       break;
     }
     case 'exchange_gems': {
@@ -140,9 +179,8 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
         } else {
           if (typeof action.piece !== 'string') invalid('Pieza inválida');
           if (action.type === 'decor_buy') {
-            const result = comprarPiezaPrueba(profile.decoracionPrueba, action.piece);
-            if (result === 'duplicada') invalid('Ya tienes esta pieza');
-            if (result === 'saldo-insuficiente') invalid('Saldo de prueba insuficiente');
+            const result = comprarPiezaPrueba(profile.decoracionPrueba, action.piece, profile);
+            if (result === 'saldo-insuficiente') invalid('Oro insuficiente');
           } else {
             if (!Number.isSafeInteger(action.unit)) invalid('Unidad inválida');
             if (action.type === 'decor_use') usarPiezaPrueba(profile.decoracionPrueba, action.piece, action.unit);
@@ -176,22 +214,10 @@ export function grantCombatRewards(profile, result, field, heroIds, telemetry, f
   }
   const gold = Math.round((result === 'win' ? 70 + random(31) : result === 'draw' ? 35 : 20) * FIELDS[field].goldMul);
   const xp = result === 'win' ? 50 : result === 'draw' ? 30 : 15;
-  const heroXp = result === 'win' ? 40 : result === 'draw' ? 25 : 15;
   profile.gold += gold; profile.xp += xp;
   let levelUp = false;
   while (profile.xp >= 80 + profile.lvl * 40) {
     profile.xp -= 80 + profile.lvl * 40; profile.lvl++; levelUp = true;
-  }
-  const heroUps = [];
-  for (const id of heroIds) {
-    const hero = profile.owned[id];
-    if (hero.lvl >= MAX_HERO_LEVEL) continue;
-    hero.xp += heroXp;
-    let up = false;
-    while (hero.lvl < MAX_HERO_LEVEL && hero.xp >= 50 + hero.lvl * 30) {
-      hero.xp -= 50 + hero.lvl * 30; hero.lvl++; up = true;
-    }
-    if (up) heroUps.push(id);
   }
   const day = Math.floor(finishedAt / DAY);
   if (profile.tasks.day <= day) {
@@ -203,5 +229,5 @@ export function grantCombatRewards(profile, result, field, heroIds, telemetry, f
     }
   }
   profile.bestCombo = Math.max(profile.bestCombo, telemetry.bestCombo);
-  return { gold, xp, heroXp, levelUp, heroUps, note: heroUps.map(id => `${HERO_BY_ID[id].name} sube de nivel`) };
+  return { gold, xp, heroXp: 0, levelUp, heroUps: [], note: [] };
 }
