@@ -15,6 +15,7 @@ import { Games } from '../src/games.js';
 import { applyAccountAction, grantCombatRewards, newAccountProfile } from '../src/account-profile.js';
 import { Board, H } from '../build/board.js';
 import { Battle, makeHeroState } from '../build/battle.js';
+import { HEROES } from '../build/data.js';
 import { Rng } from '../build/util.js';
 import { piezas } from '../build/catalogo-tienda.js';
 import { obtenerPrecioPrueba } from '../build/compras-prueba.js';
@@ -522,6 +523,44 @@ test('una base anterior conserva el perfil al añadir la revisión', () => {
   } finally { db.close(); }
 });
 
+test('desbloquea todos los personajes en cuentas nuevas y existentes sin perder progreso', async () => {
+  const app = await setup({ authoritativeProfiles: true });
+  try {
+    const login = (await app.request('/name-login', { username: 'PruebaHeroes' })).body;
+    const getProfile = () => app.request('/account-profile', null, login.token, 'GET');
+    const first = (await getProfile()).body;
+    assert.deepEqual(new Set(Object.keys(first.profile.owned)), new Set(HEROES.map(hero => hero.id)));
+
+    const legacy = structuredClone(first.profile);
+    legacy.owned.eira = { lvl: 3, xp: 0, sk: [2, 1, 0], cardProgress: 2, skillCardProgress: [1, 0, 0] };
+    delete legacy.owned.guthrie;
+    delete legacy.owned.garland;
+    legacy.cartasPersonajes.guthrie = 3;
+    app.db.db.prepare('UPDATE account_profiles SET profile_json = ? WHERE user_id = ?').run(JSON.stringify(legacy), login.user.id);
+
+    const migrated = (await getProfile()).body;
+    assert.equal(migrated.revision, first.revision + 1);
+    assert.deepEqual(new Set(Object.keys(migrated.profile.owned)), new Set(HEROES.map(hero => hero.id)));
+    assert.deepEqual(migrated.profile.owned.eira, legacy.owned.eira);
+    assert.equal(migrated.profile.cartasPersonajes.guthrie, 3);
+    assert.deepEqual(migrated.profile.owned.guthrie, { lvl: 1, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] });
+    const stored = JSON.parse(app.db.db.prepare('SELECT profile_json FROM account_profiles WHERE user_id = ?').get(login.user.id).profile_json);
+    assert.deepEqual(stored.owned, migrated.profile.owned);
+    assert.equal((await getProfile()).body.revision, migrated.revision);
+
+    const games = { db: app.db, authoritativeProfiles: true };
+    for (const hero of HEROES) {
+      const slot = hero.id === 'eira' ? 0 : 1;
+      const equipped = await app.request('/account-profile/actions', {
+        id: randomUUID(), action: { type: 'equip_hero', team: 0, slot, hero: hero.id }
+      }, login.token);
+      assert.equal(equipped.status, 200);
+      assert.equal(Games.prototype.battleSelection.call(games, login.user, [], 0).heroes[slot].id, hero.id);
+    }
+    assert.equal((await getProfile()).body.profile.team[0], 'eira');
+  } finally { await app.close(); }
+});
+
 test('una sesión antigua no obtiene acceso a los datos protegidos tras la actualización', () => {
   const db = new Database(':memory:'), token = 'a'.repeat(43), id = randomUUID();
   try {
@@ -736,6 +775,7 @@ test('cofres cobran una vez, guardan las cartas de cuenta y recuperan el mismo r
 
 test('la primera carta desbloquea al personaje y las cartas suben sus niveles y poderes', () => {
   const profile = newAccountProfile('Cartas');
+  delete profile.owned.guthrie;
   profile.gems = 2000;
   applyAccountAction(profile, { type: 'buy_chest', tier: 4 }, undefined, () => 0);
   assert.equal(profile.owned.guthrie.lvl, 1);

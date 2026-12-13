@@ -11,6 +11,23 @@ const HERO_LEVEL_CARD_COSTS = [0, 5, 8, 15, 25];
 const SKILL_CARD_COSTS = [2, 5, 10, 12, 15];
 const TASK_GOALS = [1, 3, 5];
 const TASK_REWARDS = [{ gold: 120, gems: 0 }, { gold: 150, gems: 1 }, { gold: 200, gems: 2 }];
+const DEVELOPMENT_UNLOCK_ALL_HEROES = true;
+
+function initialHero() {
+  return { lvl: 1, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] };
+}
+
+export function unlockDevelopmentHeroes(profile) {
+  if (!DEVELOPMENT_UNLOCK_ALL_HEROES) return false;
+  let changed = false;
+  for (const hero of HEROES) {
+    if (!Object.hasOwn(profile.owned, hero.id)) {
+      profile.owned[hero.id] = initialHero();
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 export function rollTasks(profile, day) {
   if (profile.tasks.day !== day) profile.tasks = { day, prog: [0, 0, 0], claimed: [false, false, false] };
@@ -21,8 +38,8 @@ export function newAccountProfile(username) {
   return {
     v: 1, name: username, photo: null, lvl: 1, xp: 0, gold: 300, gems: 10,
     wins: 0, losses: 0, draws: 0, bestCombo: 0,
-    owned: Object.fromEntries(HEROES.filter(hero => hero.start).map(hero =>
-      [hero.id, { lvl: 1, xp: 0, sk: [0, 0, 0], cardProgress: 0, skillCardProgress: [0, 0, 0] }])),
+    owned: Object.fromEntries(HEROES.filter(hero => DEVELOPMENT_UNLOCK_ALL_HEROES || hero.start).map(hero =>
+      [hero.id, initialHero()])),
     team: teams[0], teams, activeTeam: 0, tutorialDone: false, sound: true,
     lastDaily: 0, lastSpin: 0, clan: 'Sin clan', difficulty: 1,
     tasks: { day: 0, prog: [0, 0, 0], claimed: [false, false, false] }, field: 0,

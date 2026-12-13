@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, createHash } from 'node:crypto';
 import SQLite from 'better-sqlite3-multiple-ciphers';
 import { promisify } from 'node:util';
-import { applyAccountAction, grantCombatRewards, newAccountProfile, normalizeAccountHeroProgress, rollTasks } from './account-profile.js';
+import { applyAccountAction, grantCombatRewards, newAccountProfile, normalizeAccountHeroProgress, rollTasks, unlockDevelopmentHeroes } from './account-profile.js';
 import { actualizarObjetoPrueba, comprarPiezaPrueba, crearEstadoComprasPrueba, DecoracionError,
   quitarObjetoPrueba, usarPiezaPrueba } from '../build/compras-prueba.js';
 import { emptyClanDecoration, normalizarEscudosClan, piezasClan, validClanDecoration } from '../build/clan-decoration.js';
@@ -461,6 +461,10 @@ export class Database {
       row = this.db.prepare('SELECT profile_json FROM account_profiles WHERE user_id = ?').get(user.id);
     }
     const profile = JSON.parse(row.profile_json);
+    if (unlockDevelopmentHeroes(profile)) {
+      this.db.prepare('UPDATE account_profiles SET profile_json = ?, revision = revision + 1 WHERE user_id = ?')
+        .run(JSON.stringify(profile), user.id);
+    }
     if (profile.decoracionPrueba === undefined) profile.decoracionPrueba = crearEstadoComprasPrueba();
     if (profile.cartasPersonajes === undefined) profile.cartasPersonajes = {};
     normalizeAccountHeroProgress(profile);
