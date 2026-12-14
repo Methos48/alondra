@@ -592,7 +592,13 @@ export class Games {
     } else if (action.type === 'active' && (action.hero === 0 || action.hero === 1)) {
       battle.setActive(side, action.hero);
     } else if (action.type === 'cast' && Number.isInteger(action.slot) && action.slot >= 0 && action.slot < 3) {
-      battle.cast(side, action.slot);
+      if (action.target !== undefined && (!action.target || typeof action.target !== 'object' ||
+          !(['agua', 'luz', 'oscuridad'].includes(action.target.element) ||
+            (Number.isInteger(action.target.x) && action.target.x >= 0 && action.target.x < W &&
+             Number.isInteger(action.target.y) && action.target.y >= 0 && action.target.y < H)))) {
+        return this.error(user, 'Objetivo de poder inválido');
+      }
+      if (!battle.cast(side, action.slot, action.target)) this.error(user, 'No se pudo lanzar el poder');
     } else if (action.type === 'raiseRow') {
       if (!battle.raiseRow(side)) this.error(user, 'No puedes subir: tablero al tope o subida bloqueada');
       else match.slides.delete(user.id);
@@ -610,17 +616,17 @@ export class Games {
 
   sendState(match, includeIdentity = true) {
     const sides = match.battle.sides.map(side => {
-      const { grid, nextRow, rise, time, score, comboCount, bestCombo, mana, pending, swapCount,
-        shieldT, reflectT, noRiseT, frozenT, silenceT, dangerT, manaXT,
+      const { grid, nextRow, rise, time, score, comboCount, bestCombo, mana, pending, lastCommonIn, swapCount,
+        shieldT, reflectT, noRiseT, riseRushT, clarityT, manaDrainT, manaTradeT, tripleManaCostT, manaSurgeT, danoJumpsT, frozenT, silenceT, dangerT, manaXT, darkComboT, comboLockT, blockManaT, comboManaT, comboShieldT, evasionT, waterCombo,
         colLockT, colLockFrom, colLockTo, blindT, blindF } = side.board;
-      const board = { grid, nextRow, rise, time, score, comboCount, bestCombo, mana, pending, swapCount,
-        shieldT, reflectT, noRiseT, frozenT, silenceT, dangerT, manaXT,
+      const board = { grid, nextRow, rise, time, score, comboCount, bestCombo, mana, pending, lastCommonIn, swapCount,
+        shieldT, reflectT, noRiseT, riseRushT, clarityT, manaDrainT, manaTradeT, tripleManaCostT, manaSurgeT, danoJumpsT, frozenT, silenceT, dangerT, manaXT, darkComboT, comboLockT, blockManaT, comboManaT, comboShieldT, evasionT, waterCombo,
         colLockT, colLockFrom, colLockTo, blindT, blindF };
       const drag = match.slides.get(match.players[side.id].id);
       const user = match.players[side.id];
       const clan = includeIdentity ? this.db.clanOf(user.id) : null;
       return {
-        username: side.cfg.name, active: side.active, staff: side.staff, cooldowns: side.cooldowns, lastPowers: side.lastPowers,
+        username: side.cfg.name, active: side.active, staff: side.staff, cooldowns: side.cooldowns, lastPowers: side.lastPowers, lastAttacks: side.lastAttacks,
         ...(includeIdentity ? { clan: clan?.name ?? 'Sin clan', photo: this.db.accountPhoto(user.id) } : {}),
         input: { ack: side.inputAck ?? 0, drag: drag ? { id: drag.id, x: drag.x, y: drag.y,
           stopped: drag.stopped || side.board.at(drag.x, drag.y) !== drag.cell } : null },

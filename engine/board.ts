@@ -8,15 +8,16 @@ export const W = 7;
 export const H = 12;
 export const DANGER_LIMIT = 8;
 
-export interface Gem { kind: 'g'; e: Elem; frozen: number; pop: number; ay: number; ax: number; seed?: boolean }
+export interface Gem { kind: 'g'; e: Elem; frozen: number; pop: number; ay: number; ax: number; seed?: boolean; vineT?: number }
 export interface Block {
-  kind: 'b'; id: number; x: number; y: number; w: number; lvl: number;
-  cover?: Elem; element?: Elem; only?: Elem; immune?: Elem; ay: number; flash: number;
+  kind: 'b'; id: number; x: number; y: number; w: number; h?: number; lvl: number;
+  cover?: Elem; element?: Elem; only?: Elem; immune?: Elem; breakBelow?: Elem; convertOnBreak?: Elem; burnDark?: boolean; protectT?: number; freezeAfter?: number; manaOwner?: number; manaTickIn?: number; manaDrainOwner?: number; multiplyOnLand?: true; multiplyAt?: number; multiplyUntil?: number; multiplyEvery?: 0.5; towerIn?: number; towerMembers?: number[]; buried?: 'forming' | 'falling' | 'fixed'; brush?: true; candyT?: number; ay: number; flash: number;
 }
 export type Cell = Gem | Block | null;
-export interface BlockSpec { w: number; lvl?: number; cover?: Elem; element?: Elem; only?: Elem; immune?: Elem; x?: number; row?: Cell[] }
+export interface BlockSpec { w: number; h?: number; lvl?: number; cover?: Elem; element?: Elem; only?: Elem; immune?: Elem; breakBelow?: Elem; convertOnBreak?: Elem; burnDark?: boolean; protectT?: number; freezeAfter?: number; manaOwner?: number; manaTickIn?: number; manaDrainOwner?: number; multiplyStart?: true | 'land'; multiplyOnLand?: true; multiplyAt?: number; multiplyUntil?: number; multiplyEvery?: 0.5; towerIn?: number; buried?: 'forming' | 'falling'; brush?: true; x?: number; fixedX?: boolean; row?: Cell[]; attackRow?: boolean; bottomRow?: boolean }
 export interface PowerSource { heroId: string; idx: number }
-export interface Pending { at: number; spec: BlockSpec; power?: PowerSource }
+export interface Pending { at: number; spec: BlockSpec; power?: PowerSource; beneficial?: boolean; common?: boolean }
+interface IncomingGroup { specs: BlockSpec[]; recorded: boolean; common: boolean }
 
 const STEP = 0.055;      // segundos por paso de gravedad
 const POP_TIME = 0.24;   // duración de la animación de eliminación
@@ -31,26 +32,36 @@ export class Board {
   time = 0;
   pending: Pending[] = [];
   lastIn: BlockSpec[] = [];     // último ataque recibido (para devolverlo)
+  lastCommonIn: BlockSpec[] = [];
   lastInAt = 0;
   // combos
   comboAcc = 0; chain = 0; quiet = 0; comboElems: Record<string, number> = {};
   score = 0; comboCount = 0; bestCombo = 0;
   mana = 0;
   // estados temporales (segundos restantes)
-  frozenT = 0; blindT = 0; blindF = 1; shieldT = 0; reflectT = 0; noRiseT = 0; silenceT = 0;
-  echoT = 0; autoUnlT = 0; manaXT = 0; colLockT = 0; colLockFrom = 0; colLockTo = 2; dbl = false;
+  frozenT = 0; blindT = 0; blindF = 1; shieldT = 0; reflectT = 0; noRiseT = 0; riseRushT = 0; clarityT = 0; manaDrainT = 0; manaTradeT = 0; tripleManaCostT = 0; manaSurgeT = 0; danoJumpsT = 0; silenceT = 0;
+  echoT = 0; autoUnlT = 0; manaXT = 0; darkComboT = 0; comboLockT = 0; blockManaT = 0; comboManaT = 0; comboShieldT = 0; evasionT = 0; colLockT = 0; colLockFrom = 0; colLockTo = 2; dbl = false;
+  waterCombo = false;
   dangerT = 0; lost = false;
   elapsed = 0;
   swapCount = 0;
 
   // callbacks (los fija Battle)
-  onCombo: (size: number, chain: number, top: Elem) => void = () => {};
+  onCombo: (size: number, chain: number, top: Elem, elements: Readonly<Partial<Record<Elem, number>>>) => void = () => {};
   onClear: (n: number, e: Elem) => void = () => {};
   onLose: () => void = () => {};
   onEvent: (type: string, data?: any) => void = () => {};
   onEchoCombo: () => void = () => {};
+  canGrantBlockMana: (owner: number) => boolean = () => false;
+  onBlockMana: (owner: number, ticks: number) => void = () => {};
 
   private fallAcc = 0;
+  private fallingBlocks = new Set<Block>();
+  private lastLandedBlock: Block | null = null;
+  private incomingGroups = new WeakMap<Pending, IncomingGroup>();
+  private lastIncomingGroup: IncomingGroup | null = null;
+  private lastCommonGroup: IncomingGroup | null = null;
+  private spawnPlaced = false;
 
   constructor(public rng: Rng) { this.fill(); }
 
@@ -107,9 +118,20 @@ export class Board {
     const a = this.grid[this.idx(x, y)], b = this.grid[this.idx(x2, y2)];
     if (!a && !b) return false;
     if ((a && a.kind === 'b') || (b && b.kind === 'b')) return false;
-    if ((a && (a.frozen > 0 || a.pop > 0)) || (b && (b.frozen > 0 || b.pop > 0))) return false;
+    if ((a && this.nearCandy(x, y)) || (b && this.nearCandy(x2, y2))) return false;
+    if ((a && (a.frozen > 0 || a.pop > 0 || (a.vineT ?? 0) > 0)) ||
+        (b && (b.frozen > 0 || b.pop > 0 || (b.vineT ?? 0) > 0))) return false;
     if (dy !== 0 && (!a || !b)) return false; // verticalmente solo entre fichas
     return true;
+  }
+
+  private nearCandy(x: number, y: number): boolean {
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const cell = this.at(x + dx, y + dy);
+      if (cell?.kind === 'b' && (cell.candyT ?? 0) > 0) return true;
+    }
+    return false;
   }
 
   swap(x: number, y: number, dx: number, dy: number): boolean {
@@ -120,6 +142,7 @@ export class Board {
     if (a) a.ax += -dx; if (a) a.ay += -dy;
     if (b) b.ax += dx; if (b) b.ay += dy;
     this.swapCount++;
+    this.growBrushes();
     this.onEvent('swap');
     return true;
   }
@@ -141,6 +164,7 @@ export class Board {
     }
     if (x !== start) {
       this.swapCount++;
+      this.growBrushes();
       this.onEvent('swap');
     }
     return x;
@@ -151,7 +175,7 @@ export class Board {
     const out = new Set<number>();
     const ok = (x: number, y: number): Gem | null => {
       const c = this.grid[y * W + x];
-      return c && c.kind === 'g' && c.pop <= 0 && this.supported(x, y) ? c : null;
+      return c && c.kind === 'g' && c.pop <= 0 && (c.vineT ?? 0) <= 0 && this.supported(x, y) ? c : null;
     };
     for (let y = 0; y < H; y++) {
       let run: number[] = []; let e: Elem | null = null;
@@ -186,71 +210,276 @@ export class Board {
   }
 
   // ---------- bloques ----------
-  blocks(): Block[] {
+  blocks(includeCandy = false): Block[] {
     const seen = new Set<Block>();
-    for (const c of this.grid) if (c && c.kind === 'b') seen.add(c);
+    for (const c of this.grid) if (c && c.kind === 'b' && (includeCandy || (c.candyT ?? 0) <= 0)) seen.add(c);
     return [...seen];
   }
 
   /** Coloca un bloque de ataque en la fila superior si hay sitio. */
   spawn(spec: BlockSpec): boolean {
+    if ((spec.manaOwner === undefined) !== (spec.manaTickIn === undefined)) throw new Error('Bloque de maná incompleto');
+    if (spec.h !== undefined && (!Number.isInteger(spec.h) || spec.h < 1 || spec.h > H || (spec.h > 1 && spec.w !== 1))) {
+      throw new Error('Altura de bloqueo inválida');
+    }
+    if ((spec.buried !== undefined && spec.buried !== 'forming' && spec.buried !== 'falling') ||
+        (spec.brush !== undefined && spec.brush !== true) ||
+        ((spec.buried !== undefined || spec.brush) && spec.w !== 1) ||
+        (spec.buried !== undefined && spec.brush)) throw new Error('Bloque enterrado o mata inválida');
+    if ((spec.multiplyAt === undefined) !== (spec.multiplyUntil === undefined) ||
+        (spec.multiplyStart !== undefined && spec.multiplyStart !== true && spec.multiplyStart !== 'land') ||
+        (spec.multiplyOnLand !== undefined && spec.multiplyOnLand !== true) ||
+        (spec.multiplyStart !== undefined && (spec.multiplyOnLand !== undefined || spec.multiplyAt !== undefined)) ||
+        (spec.multiplyOnLand !== undefined && spec.multiplyAt !== undefined) ||
+        (spec.multiplyEvery !== undefined && (spec.multiplyEvery !== 0.5 || spec.multiplyAt === undefined)) ||
+        ((spec.multiplyStart || spec.multiplyOnLand || spec.multiplyAt !== undefined) && spec.w !== 1) ||
+        (spec.multiplyAt !== undefined && spec.multiplyUntil !== undefined &&
+          (!Number.isFinite(spec.multiplyAt) || !Number.isFinite(spec.multiplyUntil) ||
+           spec.multiplyAt < 0 || spec.multiplyAt > spec.multiplyUntil || spec.multiplyUntil - spec.multiplyAt > 2 + 1e-9))) {
+      throw new Error('Bloque multiplicador inválido');
+    }
+    if (spec.towerIn !== undefined && (spec.w !== 1 || !Number.isFinite(spec.towerIn) ||
+        spec.towerIn <= 0 || spec.towerIn > 1)) throw new Error('Bloque ascendente inválido');
+    this.spawnPlaced = false;
+    if (spec.bottomRow) {
+      if (this.autoUnlT > 0) { this.onEvent('neutralized'); return true; }
+      if (this.grid.slice(0, W).some(cell => cell !== null)) return false;
+      for (const b of this.blocks()) if (b.y === H - 1) this.removeBlock(b);
+      this.shiftUp();
+      for (let x = 0; x < W; x++) {
+        this.grid[this.idx(x, H - 1)] = { kind: 'b', id: blockSeq++, x, y: H - 1, w: 1, lvl: spec.lvl ?? 1,
+          cover: spec.cover, element: spec.element, only: spec.only, immune: spec.immune, ay: 0, flash: 0.3 };
+      }
+      this.onEvent('blockIn');
+      this.spawnPlaced = true;
+      return true;
+    }
     if (spec.row) {
-      if (spec.row.some((cell, x) => cell && this.grid[this.idx(x, 0)])) return false;
+      const row = spec.attackRow && this.autoUnlT > 0
+        ? spec.row.map(cell => cell?.kind === 'b' ? (cell.lvl <= 1 ? null : { ...cell, lvl: cell.lvl - 1 }) : cell)
+        : spec.row;
+      if (!row.some(Boolean)) { this.onEvent('neutralized'); return true; }
+      if (row.some((cell, x) => cell && this.grid[this.idx(x, 0)])) return false;
       const blocks = new Map<number, Block>();
-      spec.row.forEach((cell, x) => {
+      row.forEach((cell, x) => {
         if (!cell) return;
         if (cell.kind === 'g') this.grid[this.idx(x, 0)] = { ...cell, ay: -1, ax: 0 };
         else {
           let block = blocks.get(cell.id);
           if (!block) {
             block = { ...cell, id: blockSeq++, y: 0, ay: -1 };
+            this.syncMultiplication(block);
+            if (block.towerIn !== undefined) block.towerMembers = [];
+            if (block.buried === 'fixed') block.buried = 'falling';
             blocks.set(cell.id, block);
+            this.fallingBlocks.add(block);
           }
           this.grid[this.idx(x, 0)] = block;
         }
       });
       this.onEvent('blockIn');
+      this.spawnPlaced = true;
       return true;
     }
-    const w = clamp(spec.w, 1, W);
+    const w = clamp(spec.w, 1, W), h = spec.h ?? 1;
     let lvl = spec.lvl ?? 1;
-    if (this.autoUnlT > 0) { lvl -= 1; if (lvl <= 0) { this.onEvent('neutralized'); return true; } }
-    const free = (x: number) => x >= 0 && x + w <= W && Array.from({ length: w }, (_, k) => this.grid[this.idx(x + k, 0)] === null).every(Boolean);
+    if (this.autoUnlT > 0 && !(spec.protectT && spec.protectT > 0)) { lvl -= 1; if (lvl <= 0) { this.onEvent('neutralized'); return true; } }
+    const free = (x: number) => x >= 0 && x + w <= W &&
+      Array.from({ length: h }, (_, y) => Array.from({ length: w }, (_, k) => this.grid[this.idx(x + k, y)] === null).every(Boolean)).every(Boolean);
     let x = spec.x !== undefined ? clamp(spec.x, 0, W - w) : -1;
+    if (spec.fixedX && (x < 0 || !free(x))) return false;
     if (x < 0 || !free(x)) {
       const options: number[] = [];
       for (let k = 0; k + w <= W; k++) if (free(k)) options.push(k);
       if (!options.length) return false;
       x = this.rng.pick(options);
     }
-    const b: Block = { kind: 'b', id: blockSeq++, x, y: 0, w, lvl, cover: spec.cover, element: spec.element, only: spec.only, immune: spec.immune, ay: -1, flash: 0.3 };
-    for (let k = 0; k < w; k++) this.grid[this.idx(x + k, 0)] = b;
+    const b: Block = { kind: 'b', id: blockSeq++, x, y: 0, w, ...(h > 1 ? { h } : {}), lvl, cover: spec.cover, element: spec.element, only: spec.only, immune: spec.immune, ay: -1, flash: 0.3,
+      ...(spec.protectT !== undefined ? { protectT: spec.protectT } : {}),
+      ...(spec.freezeAfter !== undefined ? { freezeAfter: spec.freezeAfter } : {}),
+      ...(spec.manaOwner !== undefined ? { manaOwner: spec.manaOwner, manaTickIn: spec.manaTickIn } : {}),
+      ...(spec.manaDrainOwner !== undefined ? { manaDrainOwner: spec.manaDrainOwner } : {}),
+      ...(spec.multiplyStart === 'land' || spec.multiplyOnLand ? { multiplyOnLand: true as const } :
+        spec.multiplyStart === true ? { multiplyAt: this.time + 1, multiplyUntil: this.time + 3 } :
+        spec.multiplyAt !== undefined ? { multiplyAt: spec.multiplyAt, multiplyUntil: spec.multiplyUntil, multiplyEvery: spec.multiplyEvery } : {}),
+      ...(spec.towerIn !== undefined ? { towerIn: spec.towerIn, towerMembers: [] } : {}),
+      ...(spec.buried !== undefined ? { buried: spec.buried } : {}),
+      ...(spec.brush ? { brush: true as const } : {}),
+      ...(spec.breakBelow !== undefined ? { breakBelow: spec.breakBelow } : {}),
+      ...(spec.convertOnBreak !== undefined ? { convertOnBreak: spec.convertOnBreak } : {}),
+      ...(spec.burnDark !== undefined ? { burnDark: spec.burnDark } : {}) };
+    this.syncMultiplication(b);
+    for (let y = 0; y < h; y++) for (let k = 0; k < w; k++) this.grid[this.idx(x + k, y)] = b;
+    this.fallingBlocks.add(b);
     this.onEvent('blockIn', b);
+    this.spawnPlaced = true;
     return true;
   }
 
-  private blockToGems(b: Block, previous: Block): void {
-    for (let k = 0; k < b.w; k++) {
-      const g = this.newGem(); g.ay = 0; g.pop = 0;
-      this.grid[this.idx(b.x + k, b.y)] = g;
+  trackIncoming(pending: Pending[]): void {
+    const group: IncomingGroup = { specs: [], recorded: false, common: pending.length > 0 && pending.every(item => item.common === true) };
+    for (const item of pending) this.incomingGroups.set(item, group);
+  }
+
+  private gemToBlock(x: number, y: number, element: Elem): void {
+    const cell = this.at(x, y);
+    if (!cell || cell.kind !== 'g' || cell.pop > 0) return;
+    const ids = new Set(this.blocks(true).map(block => block.id));
+    while (ids.has(blockSeq)) blockSeq++;
+    this.grid[this.idx(x, y)] = { kind: 'b', id: blockSeq++, x, y, w: 1, lvl: 1, element, ay: 0, flash: 0.4 };
+  }
+
+  private growBrushes(): void {
+    const buried = this.blocks().filter(block => block.buried === 'fixed');
+    const ids = new Set(this.blocks(true).map(block => block.id));
+    for (const block of buried) {
+      const empty: { x: number; y: number }[] = [];
+      for (let y = block.y + 1; y < H; y++) for (let x = 0; x < W; x++) {
+        if (this.at(x, y) === null) empty.push({ x, y });
+      }
+      if (!empty.length) continue;
+      const { x, y } = this.rng.pick(empty);
+      while (ids.has(blockSeq)) blockSeq++;
+      const brush: Block = { kind: 'b', id: blockSeq++, x, y, w: 1, lvl: 3, element: 'naturaleza', brush: true, ay: 0, flash: 0.4 };
+      ids.add(brush.id);
+      this.grid[this.idx(x, y)] = brush;
+      this.fallingBlocks.add(brush);
+    }
+  }
+
+  private syncMultiplication(block: Block): void {
+    if (block.multiplyAt === undefined || block.multiplyUntil === undefined) return;
+    while (block.multiplyAt <= this.time + 1e-9) block.multiplyAt += block.multiplyEvery ?? 1;
+    if (block.multiplyAt > block.multiplyUntil + 1e-9) {
+      delete block.multiplyAt; delete block.multiplyUntil; delete block.multiplyEvery;
+    }
+  }
+
+  private multiplyBlocks(): void {
+    while (true) {
+      const active = this.blocks().filter(block => block.multiplyAt !== undefined && block.multiplyUntil !== undefined &&
+        block.multiplyAt <= this.time + 1e-9);
+      if (!active.length) return;
+      const at = Math.min(...active.map(block => block.multiplyAt!));
+      const ready = active.filter(block => block.multiplyAt! <= at + 1e-9);
+      const ids = new Set(this.blocks(true).map(block => block.id));
+      for (const block of ready) {
+        const next = block.multiplyAt! + (block.multiplyEvery ?? 1);
+        if (next > block.multiplyUntil! + 1e-9) { delete block.multiplyAt; delete block.multiplyUntil; delete block.multiplyEvery; }
+        else block.multiplyAt = next;
+        const options: { x: number; y: number }[] = [];
+        for (const [dx, dy] of [[0, -1], [-1, 0], [1, 0], [0, 1]]) {
+          const x = block.x + dx, y = block.y + dy;
+          if (x < 0 || x >= W || y < 0 || y >= H) continue;
+          const cell = this.at(x, y);
+          if (cell === null || (cell.kind === 'g' && cell.pop <= 0)) options.push({ x, y });
+        }
+
+        if (!options.length) continue;
+        const { x, y } = this.rng.pick(options);
+        while (ids.has(blockSeq)) blockSeq++;
+        const copy: Block = { ...block, id: blockSeq++, x, y, ay: 0, flash: 0.4 };
+        if (copy.towerIn !== undefined) copy.towerMembers = [];
+        ids.add(copy.id);
+        this.grid[this.idx(x, y)] = copy;
+        this.fallingBlocks.add(copy);
+      }
+    }
+  }
+
+  private growTowers(dt: number): void {
+    let remaining = dt;
+    while (remaining > 1e-9) {
+      const active = this.blocks().filter(block => block.towerIn !== undefined);
+      if (!active.length) return;
+      const step = Math.min(remaining, ...active.map(block => block.towerIn!));
+      for (const block of active) block.towerIn! -= step;
+      remaining -= step;
+      const ready = active.filter(block => block.towerIn! <= 1e-9);
+      if (!ready.length) return;
+      const ids = new Set(this.blocks(true).map(block => block.id));
+      for (const block of ready) {
+        block.towerIn = 1;
+        const members = (block.towerMembers ?? []).filter(id => ids.has(id));
+        block.towerMembers = members;
+        for (let y = block.y - 1; y >= 0; y--) {
+          const cell = this.at(block.x, y);
+          if (cell?.kind === 'b') {
+            if (members.includes(cell.id)) continue;
+            if ((cell.candyT ?? 0) > 0) break;
+            cell.lvl++; cell.flash = 0.4;
+            members.push(cell.id);
+          } else if (cell === null || cell.pop <= 0) {
+            while (ids.has(blockSeq)) blockSeq++;
+            const copy: Block = { kind: 'b', id: blockSeq++, x: block.x, y, w: 1, lvl: 1, element: block.element, ay: 0, flash: 0.4 };
+            ids.add(copy.id);
+            members.push(copy.id);
+            this.grid[this.idx(copy.x, y)] = copy;
+            this.fallingBlocks.add(copy);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  private burnDarkNeighbors(): void {
+    for (const block of this.blocks()) {
+      if (!block.burnDark) continue;
+      const positions: number[][] = [];
+      for (let y = block.y; y < block.y + (block.h ?? 1); y++) positions.push([block.x - 1, y], [block.x + block.w, y]);
+      for (let x = block.x; x < block.x + block.w; x++) positions.push([x, block.y - 1], [x, block.y + (block.h ?? 1)]);
+      for (const [x, y] of positions) {
+        const cell = this.at(x, y);
+        if (cell?.kind === 'g' && cell.e === 'oscuridad' && cell.pop <= 0) this.gemToBlock(x, y, 'fuego');
+      }
+    }
+  }
+
+  private blockToGems(b: Block, previous: Block, to?: Elem): void {
+    for (let dy = 0; dy < (b.h ?? 1); dy++) for (let k = 0; k < b.w; k++) {
+      if (b.brush) this.grid[this.idx(b.x + k, b.y + dy)] = null;
+      else {
+        const g = this.newGem(to); g.ay = 0; g.pop = 0;
+        this.grid[this.idx(b.x + k, b.y + dy)] = g;
+      }
+    }
+    if (b.breakBelow && b.y + (b.h ?? 1) < H) for (let k = 0; k < b.w; k++) {
+      this.gemToBlock(b.x + k, b.y + (b.h ?? 1), b.breakBelow);
+    }
+    if (b.convertOnBreak) {
+      const count = 1 + this.rng.int(2);
+      const gems = this.rng.shuffle(this.gems().filter(({ g }) => g.pop <= 0));
+      for (const { x, y } of gems.slice(0, count)) this.gemToBlock(x, y, b.convertOnBreak);
     }
     this.onEvent('blockFree', previous);
   }
 
   /** Quita niveles a un bloque. byElem: elemento de la combinación (respeta only/immune). */
-  unlock(b: Block, levels = 1, byElem?: Elem, full = false): boolean {
+  unlock(b: Block, levels = 1, byElem?: Elem, full = false, to?: Elem): boolean {
+    if ((b.candyT ?? 0) > 0) return false;
+    if ((b.protectT ?? 0) > 0) return false;
     if (byElem) {
+      if (this.comboLockT > 0 && b.lvl <= 1) return false;
       if (b.immune === byElem) return false;
       if (b.only && b.only !== byElem) return false;
     }
     const previous = { ...b };
     b.lvl -= full ? b.lvl : levels; b.flash = 0.25;
-    if (b.lvl <= 0) { this.blockToGems(b, previous); return true; }
+    if (b.lvl <= 0) { this.blockToGems(b, previous, to); return true; }
     if (b.lvl === 1) b.cover = b.only ? b.cover : undefined;
     return true;
   }
 
-  removeBlock(b: Block): void { for (let k = 0; k < b.w; k++) this.grid[this.idx(b.x + k, b.y)] = null; }
+  removeBlock(b: Block): void {
+    if ((b.candyT ?? 0) > 0) return;
+    for (let dy = 0; dy < (b.h ?? 1); dy++) for (let k = 0; k < b.w; k++) this.grid[this.idx(b.x + k, b.y + dy)] = null;
+  }
+
+  lastLanded(): Block | null {
+    const b = this.lastLandedBlock;
+    return b && (b.candyT ?? 0) <= 0 && this.at(b.x, b.y) === b && !this.fallingBlocks.has(b) ? b : null;
+  }
 
   // ---------- utilidades para poderes ----------
   gems(): { g: Gem; x: number; y: number }[] {
@@ -285,26 +514,75 @@ export class Board {
 
   update(dt: number): void {
     if (this.lost) return;
+    const previousTime = this.time, evasionUntil = previousTime + this.evasionT, comboShieldUntil = previousTime + this.comboShieldT;
+    const clarityUntil = previousTime + this.clarityT;
+    const stoppedTime = Math.min(dt, this.noRiseT);
+    const rushedTime = Math.max(0, Math.min(dt, this.riseRushT) - stoppedTime);
     this.time += dt; this.elapsed += dt;
-    for (const k of ['frozenT', 'blindT', 'shieldT', 'reflectT', 'noRiseT', 'silenceT', 'echoT', 'autoUnlT', 'manaXT', 'colLockT'] as const) {
-      if (this[k] > 0) this[k] = Math.max(0, this[k] - dt);
+    for (const k of ['frozenT', 'blindT', 'shieldT', 'reflectT', 'noRiseT', 'riseRushT', 'clarityT', 'manaDrainT', 'manaTradeT', 'tripleManaCostT', 'manaSurgeT', 'danoJumpsT', 'silenceT', 'echoT', 'autoUnlT', 'manaXT', 'darkComboT', 'comboLockT', 'blockManaT', 'comboManaT', 'comboShieldT', 'evasionT', 'colLockT'] as const) {
+      if (this[k] > 0) {
+        const remaining = this[k] - dt;
+        this[k] = remaining > 1e-9 ? remaining : 0;
+      }
     }
     // animaciones y temporizadores de celdas
-    const seen = new Set<Block>();
+    const seen = new Set<Block>(), freezeReady: Block[] = [];
     for (let i = 0; i < this.grid.length; i++) {
       const c = this.grid[i]; if (!c) continue;
       if (c.kind === 'g') {
         if (c.frozen > 0) c.frozen = Math.max(0, c.frozen - dt);
+        if (c.vineT !== undefined && c.vineT > 0) c.vineT = Math.max(0, c.vineT - dt);
         if (c.pop > 0) { c.pop -= dt; if (c.pop <= 0) { this.grid[i] = null; } }
         c.ay = this.decay(c.ay, dt * 18); c.ax = this.decay(c.ax, dt * 14);
       } else if (!seen.has(c)) {
         seen.add(c); c.ay = this.decay(c.ay, dt * 18); if (c.flash > 0) c.flash -= dt;
+        if (c.candyT !== undefined) {
+          const remaining = c.candyT - dt;
+          if (remaining > 1e-9) c.candyT = remaining;
+          else delete c.candyT;
+        }
+        if (c.protectT !== undefined && c.protectT > 0) c.protectT = Math.max(0, c.protectT - dt);
+        if (c.freezeAfter !== undefined && c.freezeAfter > 0) {
+          const freezeAt = previousTime + c.freezeAfter;
+          const remaining = c.freezeAfter - dt;
+          c.freezeAfter = remaining > 1e-9 ? remaining : 0;
+          if (c.freezeAfter === 0 && freezeAt + 1e-9 >= clarityUntil) freezeReady.push(c);
+        }
+        if ((c.manaOwner === undefined) !== (c.manaTickIn === undefined)) throw new Error('Bloque de maná incompleto');
+        if (c.manaOwner !== undefined && c.manaTickIn !== undefined && this.canGrantBlockMana(c.manaOwner)) {
+          const remaining = c.manaTickIn - dt;
+          if (remaining > 1e-9) c.manaTickIn = remaining;
+          else {
+            const ticks = 1 + Math.floor(Math.max(0, -remaining + 1e-9) / 5);
+            c.manaTickIn = clamp(remaining + 5 * ticks, 0, 5);
+            this.onBlockMana(c.manaOwner, ticks);
+          }
+        }
       }
     }
+    for (const block of freezeReady) {
+      const candidates: Gem[] = [];
+      for (let dy = -1; dy <= (block.h ?? 1); dy++) for (let dx = -1; dx <= block.w; dx++) {
+        if (dy >= 0 && dy < (block.h ?? 1) && dx >= 0 && dx < block.w) continue;
+        const cell = this.at(block.x + dx, block.y + dy);
+        if (cell?.kind === 'g' && cell.pop <= 0) candidates.push(cell);
+      }
+      if (candidates.length) {
+        const gem = this.rng.pick(candidates);
+        gem.frozen = Math.max(gem.frozen, 3);
+      }
+    }
+    this.multiplyBlocks();
+    this.growTowers(dt);
     // gravedad por pasos
+    this.burnDarkNeighbors();
     this.fallAcc += dt;
     let moved = false;
-    while (this.fallAcc >= STEP) { this.fallAcc -= STEP; moved = this.gravity() || moved; }
+    while (this.fallAcc >= STEP) {
+      this.fallAcc -= STEP; moved = this.gravity(this.time - this.fallAcc) || moved;
+      this.burnDarkNeighbors();
+    }
+    this.multiplyBlocks();
     // coincidencias
     const m = this.findMatches();
     if (m.size > 0) this.resolveMatches(m);
@@ -315,14 +593,32 @@ export class Board {
     // ataques pendientes
     for (let i = this.pending.length - 1; i >= 0; i--) {
       const p = this.pending[i];
-      if (this.time >= p.at && this.spawn(p.spec)) this.pending.splice(i, 1);
+      if (this.time < p.at) continue;
+      if (!p.beneficial && (Math.max(previousTime, p.at) < evasionUntil ||
+          (p.common && Math.max(previousTime, p.at) + 1e-9 < comboShieldUntil))) {
+        this.pending.splice(i, 1);
+        this.onEvent('neutralized');
+      } else if (this.spawn(p.spec)) {
+        this.pending.splice(i, 1);
+        const group = this.spawnPlaced ? this.incomingGroups.get(p) : undefined;
+        if (group) {
+          group.specs.push({ ...p.spec });
+          if (!group.recorded) {
+            group.recorded = true; this.lastIncomingGroup = group;
+            if (group.common) this.lastCommonGroup = group;
+          }
+          if (this.lastIncomingGroup === group) { this.lastIn = group.specs.slice(); this.lastInAt = this.time; }
+          if (this.lastCommonGroup === group) this.lastCommonIn = group.specs.slice();
+        }
+      }
     }
     // ascenso de la fila nueva
     const blocked = this.noRiseT > 0 || this.popping() || this.comboAcc > 0;
-    if (!blocked) this.rise += dt * this.riseSpeed();
+    if (!blocked) this.rise += (dt - stoppedTime + rushedTime) * this.riseSpeed();
     if (this.rise >= 1) {
       if (this.rowOccupied(0)) this.rise = 0.999; else this.pushRow();
     }
+    this.burnDarkNeighbors();
     // peligro / derrota
     const danger = this.isInDanger();
     this.dangerT = danger ? this.dangerT + dt : Math.max(0, this.dangerT - dt * 2);
@@ -334,12 +630,18 @@ export class Board {
   private rowOccupied(y: number, settledOnly = false): boolean {
     for (let x = 0; x < W; x++) {
       const c = this.grid[this.idx(x, y)];
-      if (c && !(c.kind === 'g' && c.pop > 0)) { if (!settledOnly || this.supported(x, y)) return true; }
+      if (c && !(c.kind === 'g' && c.pop > 0)) {
+        const supported = c.kind === 'b'
+          ? c.buried === 'fixed' || c.y + (c.h ?? 1) >= H ||
+            Array.from({ length: c.w }, (_, k) => this.at(c.x + k, c.y + (c.h ?? 1))).some(Boolean)
+          : this.supported(x, y);
+        if (!settledOnly || supported) return true;
+      }
     }
     return false;
   }
 
-  private gravity(): boolean {
+  private gravity(stepTime: number): boolean {
     let moved = false;
     const doneBlocks = new Set<Block>();
     for (let y = H - 2; y >= 0; y--) {
@@ -347,17 +649,38 @@ export class Board {
         const c = this.grid[this.idx(x, y)];
         if (!c) continue;
         if (c.kind === 'g') {
-          if (this.grid[this.idx(x, y + 1)] === null) {
+          if ((c.vineT ?? 0) <= 0 && !this.nearCandy(x, y) && this.grid[this.idx(x, y + 1)] === null) {
             this.grid[this.idx(x, y + 1)] = c; this.grid[this.idx(x, y)] = null; c.ay -= 1; moved = true;
           }
         } else if (!doneBlocks.has(c)) {
           doneBlocks.add(c);
-          let free = true;
-          for (let k = 0; k < c.w; k++) if (this.grid[this.idx(c.x + k, y + 1)] !== null) { free = false; break; }
+          if (c.buried === 'fixed') continue;
+          const h = c.h ?? 1, bottom = c.y + h - 1;
+          let free = bottom < H - 1;
+          for (let k = 0; free && k < c.w; k++) if (this.grid[this.idx(c.x + k, bottom + 1)] !== null) free = false;
           if (free) {
-            for (let k = 0; k < c.w; k++) { this.grid[this.idx(c.x + k, y + 1)] = c; this.grid[this.idx(c.x + k, y)] = null; }
-            c.y = y + 1; c.ay -= 1; moved = true;
+            for (let dy = h - 1; dy >= 0; dy--) for (let k = 0; k < c.w; k++) {
+              this.grid[this.idx(c.x + k, c.y + dy + 1)] = c; this.grid[this.idx(c.x + k, c.y + dy)] = null;
+            }
+            c.y++; c.ay -= 1; moved = true; this.fallingBlocks.add(c);
           }
+        }
+      }
+    }
+    for (const b of this.fallingBlocks) {
+      if (this.at(b.x, b.y) !== b) { this.fallingBlocks.delete(b); continue; }
+      if (b.y + (b.h ?? 1) >= H || Array.from({ length: b.w }, (_, k) => this.at(b.x + k, b.y + (b.h ?? 1))).some(Boolean)) {
+        this.fallingBlocks.delete(b);
+        this.lastLandedBlock = b;
+        if (b.buried === 'forming' || b.buried === 'falling') {
+          if (b.buried === 'forming') b.lvl++;
+          b.buried = 'fixed';
+        }
+        if (b.multiplyOnLand) {
+          delete b.multiplyOnLand;
+          b.multiplyAt = stepTime + 1;
+          b.multiplyUntil = stepTime + 3;
+          b.multiplyEvery = 0.5;
         }
       }
     }
@@ -372,8 +695,10 @@ export class Board {
       elemCount[g.e] = (elemCount[g.e] || 0) + 1;
       const x = i % W, y = Math.floor(i / W);
       for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        const n = this.at(x + dx, y + dy);
-        if (n && n.kind === 'b') { if (!touched.has(n)) touched.set(n, new Set()); touched.get(n)!.add(g.e); }
+        for (let distance = 1; distance <= (this.danoJumpsT > 0 ? 2 : 1); distance++) {
+          const n = this.at(x + dx * distance, y + dy * distance);
+          if (n && n.kind === 'b') { if (!touched.has(n)) touched.set(n, new Set()); touched.get(n)!.add(g.e); }
+        }
       }
     }
     if (touched.size) {
@@ -384,8 +709,8 @@ export class Board {
           const cell = this.at(x, y);
           if (cell && cell.kind === 'b' && cell !== b) adjacent.add(cell);
         };
-        add(b.x - 1, b.y); add(b.x + b.w, b.y);
-        for (let x = b.x; x < b.x + b.w; x++) { add(x, b.y - 1); add(x, b.y + 1); }
+        for (let y = b.y; y < b.y + (b.h ?? 1); y++) { add(b.x - 1, y); add(b.x + b.w, y); }
+        for (let x = b.x; x < b.x + b.w; x++) { add(x, b.y - 1); add(x, b.y + (b.h ?? 1)); }
         neighbors.set(b, adjacent);
       }
       const queue: [Block, Elem][] = [];
@@ -414,13 +739,13 @@ export class Board {
   }
 
   private closeCombo(): void {
-    const size = this.comboAcc, chain = this.chain;
+    const size = this.comboAcc, chain = this.chain, elements = this.comboElems;
     let top: Elem = 'agua', best = -1;
     for (const k in this.comboElems) if (this.comboElems[k] > best) { best = this.comboElems[k]; top = k as Elem; }
     this.score += Math.round(size * 10 * (1 + 0.25 * (chain - 1)));
     this.comboCount++; this.bestCombo = Math.max(this.bestCombo, size);
     this.comboAcc = 0; this.chain = 0; this.quiet = 0; this.comboElems = {};
-    this.onCombo(size, chain, top);
+    this.onCombo(size, chain, top, elements);
     if (this.echoT > 0) this.onEchoCombo();
   }
 
@@ -431,16 +756,22 @@ export class Board {
     return true;
   }
 
-  private pushRow(): void {
+  private shiftUp(): void {
     for (let y = 1; y < H; y++) for (let x = 0; x < W; x++) {
       const c = this.grid[this.idx(x, y)];
       if (!c) continue;
       if (c.kind === 'g') { this.grid[this.idx(x, y - 1)] = c; this.grid[this.idx(x, y)] = null; }
-      else if (c.x === x) { // mueve el bloque completo una vez
-        for (let k = 0; k < c.w; k++) { this.grid[this.idx(c.x + k, y - 1)] = c; this.grid[this.idx(c.x + k, y)] = null; }
+      else if (c.x === x && c.y === y) { // mueve el bloque completo una vez
+        for (let dy = 0; dy < (c.h ?? 1); dy++) for (let k = 0; k < c.w; k++) {
+          this.grid[this.idx(c.x + k, y + dy - 1)] = c; this.grid[this.idx(c.x + k, y + dy)] = null;
+        }
         c.y = y - 1;
       }
     }
+  }
+
+  private pushRow(): void {
+    this.shiftUp();
     for (let x = 0; x < W; x++) this.grid[this.idx(x, H - 1)] = this.nextRow[x];
     this.nextRow = this.genRow(this.grid.slice((H - 1) * W, H * W), this.grid.slice((H - 2) * W, (H - 1) * W));
     this.rise = Math.max(0, this.rise - 1);

@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { comprarCofre } from '../build/cofres.js';
-import { FIELDS, HEROES } from '../build/data.js';
+import { FIELDS, HEROES, HERO_BY_ID } from '../build/data.js';
 import { actualizarObjetoPrueba, comprarPiezaPrueba, crearEstadoComprasPrueba, DecoracionError,
   quitarObjetoPrueba, usarPiezaPrueba } from '../build/compras-prueba.js';
 
@@ -120,6 +120,7 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
       const hero = typeof action.hero === 'string' && Object.hasOwn(profile.owned, action.hero) ? profile.owned[action.hero] : null;
       const skill = index(action.skill, 3, 'Poder');
       if (!hero) invalid('Personaje no disponible');
+      if (!HERO_BY_ID[action.hero]?.skills[skill].fx.length) invalid('Poder pendiente de implementar');
       const level = hero.sk[skill];
       if (level >= MAX_SKILL_LEVEL || level >= hero.lvl) invalid('Poder no disponible para mejorar');
       spendCharacterCard(profile, action.hero);

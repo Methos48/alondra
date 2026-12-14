@@ -589,8 +589,39 @@ test('el servidor conserva el poder, controla su recarga y la envía en el estad
   assert.equal(side.cooldowns[0][1], 5);
   cast();
   assert.equal(battle.events.at(-1).why, 'recarga');
+  side.board.darkComboT = 3.25;
+  side.board.comboLockT = 0.75;
+  side.board.blockManaT = 2.5;
+  side.board.comboManaT = 4.25;
+  side.board.comboShieldT = 3.75;
+  side.board.riseRushT = 2.25;
+  side.board.clarityT = 1.75;
+  side.board.pending.push({ at: 2, spec: { w: 1, breakBelow: 'agua', convertOnBreak: 'oscuridad', freezeAfter: 3, manaOwner: 0, manaTickIn: 5 }, common: true });
+  side.board.grid[0] = { kind: 'b', id: 9999, x: 0, y: 0, w: 1, lvl: 1, manaOwner: 1, manaTickIn: 3.5, ay: 0, flash: 0 };
+  side.board.lastCommonIn = [{ w: 3, lvl: 1, element: 'agua' }];
+  side.board.evasionT = 1.75;
+  side.board.waterCombo = true;
   games.sendState(match);
   assert.equal(messages.at(-1).sides[0].cooldowns[0][1], 5);
+  assert.equal(messages.at(-1).sides[0].board.darkComboT, 3.25);
+  assert.equal(messages.at(-1).sides[0].board.comboLockT, 0.75);
+  assert.equal(messages.at(-1).sides[0].board.blockManaT, 2.5);
+  assert.equal(messages.at(-1).sides[0].board.comboManaT, 4.25);
+  assert.equal(messages.at(-1).sides[0].board.comboShieldT, 3.75);
+  assert.equal(messages.at(-1).sides[0].board.riseRushT, 2.25);
+  assert.equal(messages.at(-1).sides[0].board.clarityT, 1.75);
+  assert.equal(messages.at(-1).sides[0].board.pending[0].common, true);
+  assert.equal(messages.at(-1).sides[0].board.pending[0].spec.breakBelow, 'agua');
+  assert.equal(messages.at(-1).sides[0].board.pending[0].spec.convertOnBreak, 'oscuridad');
+  assert.equal(messages.at(-1).sides[0].board.pending[0].spec.freezeAfter, 3);
+  assert.equal(messages.at(-1).sides[0].board.pending[0].spec.manaOwner, 0);
+  assert.equal(messages.at(-1).sides[0].board.pending[0].spec.manaTickIn, 5);
+  assert.equal(messages.at(-1).sides[0].board.grid[0].manaOwner, 1);
+  assert.equal(messages.at(-1).sides[0].board.grid[0].manaTickIn, 3.5);
+  assert.deepEqual(messages.at(-1).sides[0].board.lastCommonIn, [{ w: 3, lvl: 1, element: 'agua' }]);
+  assert.equal(messages.at(-1).sides[0].board.evasionT, 1.75);
+  assert.equal(messages.at(-1).sides[0].board.waterCombo, true);
+  assert.deepEqual(messages.at(-1).sides[0].lastAttacks[0], { heroId: 'eira', idx: 1, at: 0 });
   assert.deepEqual(messages.at(-1).sides[0].staff, [[1, 2, 3], [1, 2, 3]]);
   assert.deepEqual(messages.at(-1).sides[1].pendingPowers, [
     { at: 1.1, power: { heroId: 'eira', idx: 1 } },
@@ -600,6 +631,978 @@ test('el servidor conserva el poder, controla su recarga y la envía en el estad
   side.board.mana = 10;
   cast();
   assert.equal(side.cooldowns[0][1], 10);
+});
+
+test('el servidor valida el objetivo de Nacilë y transmite la ficha enredada', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'nacile'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const side = battle.sides[0], rival = battle.sides[1].board, messages = [];
+  side.board.mana = 10;
+  rival.grid.fill(null);
+  rival.grid[rival.idx(6, H - 1)] = rival.newGem('agua');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'target', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2, target: { x: -1, y: 11 } } });
+  assert.match(messages.at(-1).message, /Objetivo/);
+  assert.equal(side.board.mana, 10);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2, target: { x: 6, y: 11 } } });
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.grid[rival.idx(6, 11)].vineT, 5);
+});
+
+for (const [hero, slot] of [['katyin', 1], ['nemole', 2], ['nuramin', 2]]) test(`el servidor valida la ficha propia elegida por ${hero}`, () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', hero), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const side = battle.sides[0], rival = battle.sides[1].board, messages = [];
+  side.board.mana = 10; side.board.grid.fill(null); rival.grid.fill(null);
+  side.board.grid[side.board.idx(1, 11)] = side.board.newGem('fuego');
+  rival.grid[rival.idx(2, 11)] = rival.newGem('luz');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'own-gem', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot, target: { x: 2, y: 11 } } });
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(side.board.mana, 10);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot, target: { x: 1, y: 11 } } });
+  games.sendState(match);
+  const selected = messages.at(-1).sides[0].board.grid[side.board.idx(1, 11)];
+  if (hero === 'katyin') assert.equal(selected.e, 'agua');
+  else assert.equal(selected, null);
+  assert.equal(messages.at(-1).sides[1].board.grid[rival.idx(2, 11)].e, 'luz');
+});
+
+test('el servidor valida y libera la barra vertical elegida por Candance', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'candance'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const side = battle.sides[0], messages = [];
+  side.board.mana = 10; side.board.grid.fill(null);
+  assert.equal(side.board.spawn({ w: 1, h: 3, x: 3, lvl: 3, element: 'fuego' }), true);
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'candance-vertical', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2, target: { x: 1, y: 1 } } });
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(side.board.mana, 10);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2, target: { x: 3, y: 2 } } });
+  games.sendState(match);
+  const grid = messages.at(-1).sides[0].board.grid;
+  for (let y = 0; y < 3; y++) assert.equal(grid[side.board.idx(3, y)].kind, 'g');
+  assert.equal(messages.at(-1).sides[0].board.mana, 3);
+});
+
+test('el servidor valida el bloqueo propio antes de devolverlo', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'narie'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const side = battle.sides[0], rival = battle.sides[1].board, messages = [];
+  side.board.mana = 10; side.board.grid.fill(null); rival.grid.fill(null);
+  side.board.grid[side.board.idx(1, 11)] = { kind: 'b', id: 10, x: 1, y: 11, w: 1, lvl: 2, element: 'agua', ay: 0, flash: 0 };
+  rival.grid[rival.idx(2, 11)] = { kind: 'b', id: 11, x: 2, y: 11, w: 1, lvl: 1, ay: 0, flash: 0 };
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'own-target', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 0, target: { x: 2, y: 11 } } });
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(side.board.mana, 10);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 0, target: { x: 1, y: 11 } } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.grid[side.board.idx(1, 11)], null);
+  assert.equal(messages.at(-1).sides[1].board.pending[0].spec.lvl, 2);
+});
+
+test('el servidor valida el cuadro elegido para el látigo amplio de Miriel', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'miriel'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[0].board, messages = [];
+  board.mana = 10; board.grid.fill(null);
+  board.grid[board.idx(1, 11)] = { kind: 'b', id: 10, x: 1, y: 11, w: 1, lvl: 2, element: 'agua', ay: 0, flash: 0 };
+  board.grid[board.idx(2, 11)] = { kind: 'b', id: 11, x: 2, y: 11, w: 1, lvl: 2, element: 'luz', ay: 0, flash: 0 };
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'miriel', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1, target: { x: 3, y: 11 } } });
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(board.mana, 10);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1, target: { x: 1, y: 11 } } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.grid[board.idx(1, 11)].lvl, 1);
+  assert.equal(messages.at(-1).sides[0].board.grid[board.idx(2, 11)].lvl, 1);
+});
+
+for (const [hero, element] of [['oliover', 'fuego'], ['milo', 'luz']]) test(`el servidor aplica y transmite la diagonal reforzada de ${hero}`, () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', hero), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  board.grid[board.idx(2, 2)] = { kind: 'b', id: 100, x: 2, y: 2, w: 1, lvl: 2, element: 'agua', ay: 0, flash: 0 };
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'oliover', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(board.at(2, 2).lvl, 2);
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const grid = messages.at(-1).sides[1].board.grid;
+  assert.equal(grid[board.idx(2, 2)].lvl, 3);
+  for (let x = 0; x < 7; x++) assert.equal(grid[board.idx(x, x)].kind, 'b');
+  assert.equal(grid[board.idx(0, 0)].element, element);
+});
+
+test('el servidor aplica y transmite los dulces de Conrad', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'conrad'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'conrad', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const candies = messages.at(-1).sides[1].board.grid.filter(cell => cell?.candyT > 0);
+  assert.equal(candies.length, 2);
+  assert.ok(candies.every(candy => candy.candyT === 5 && candy.w === 1));
+});
+
+test('el servidor aplica y transmite la meditación de Zephyr', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'zephyr'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[0].board, messages = [];
+  board.mana = 10;
+  board.grid.fill(null);
+  board.grid[board.idx(0, 11)] = { kind: 'b', id: 101, x: 0, y: 11, w: 1, lvl: 3, element: 'agua', ay: 0, flash: 0 };
+  board.grid[board.idx(1, 11)] = { kind: 'b', id: 102, x: 1, y: 11, w: 1, lvl: 1, immune: 'luz', ay: 0, flash: 0 };
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'zephyr', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  games.sendState(match);
+  const grid = messages.at(-1).sides[0].board.grid;
+  assert.equal(grid[board.idx(0, 11)].kind, 'g');
+  assert.equal(grid[board.idx(1, 11)].immune, 'luz');
+});
+
+test('el servidor transmite los cuadros originales de fuego de Keegan', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'keegan'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'keegan-fire', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  assert.ok(messages.at(-1).sides[1].board.pending.every(item => item.spec.burnDark));
+  assert.equal(messages.at(-1).sides[1].board.pending.length, 3);
+  board.update(1.5);
+  games.sendState(match);
+  const originals = messages.at(-1).sides[1].board.grid.filter(cell => cell?.burnDark);
+  assert.equal(originals.length, 3);
+  assert.equal(new Set(originals.map(block => block.x)).size, 3);
+});
+
+test('el servidor transmite y ejecuta el drenaje de Aranissë', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'aranisse'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'aranisse-drain', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 0 } });
+  caster.board.mana = 2; target.board.mana = 8;
+  battle.time = target.pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.manaDrainT, 5);
+  for (let i = 0; i < 20; i++) battle.update(0.05);
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.mana, 2.5);
+  assert.equal(messages.at(-1).sides[1].board.mana, 7.5);
+  assert.ok(Math.abs(messages.at(-1).sides[1].board.manaDrainT - 4) < 1e-8);
+});
+
+test('el servidor transmite y aplica el coste triple de Aranissë', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'aranisse'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  target.board.mana = 10;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'aranisse-cost', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  battle.time = target.pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.tripleManaCostT, 5);
+  games.action(players[1], { id: match.id, action: { type: 'cast', slot: 1 } });
+  assert.equal(target.board.mana, 10);
+  games.action(players[1], { id: match.id, action: { type: 'cast', slot: 0 } });
+  assert.equal(target.board.mana, 1);
+});
+
+test('el servidor transmite y aplica el impulso de Aranissë', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'aranisse'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.board.mana = 10;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'aranisse-surge', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.manaSurgeT, 5);
+  assert.equal(caster.board.mana, 3);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 0 } });
+  assert.equal(caster.board.mana, 1.5);
+});
+
+test('el servidor transmite el banquete de Giliel conservando el bloqueo devuelto', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'giliel'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  caster.board.grid.fill(null);
+  const block = { kind: 'b', id: 777, x: 1, y: 8, w: 2, lvl: 2, element: 'agua', cover: 'agua', only: 'fuego', ay: 0, flash: 0 };
+  caster.board.grid[caster.board.idx(1, 8)] = block;
+  caster.board.grid[caster.board.idx(2, 8)] = block;
+  caster.board.grid[caster.board.idx(0, 9)] = caster.board.newGem('luz');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'giliel-feast', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  const state = messages.at(-1);
+  assert.equal(state.sides[0].board.grid[caster.board.idx(1, 8)], null);
+  assert.equal(state.sides[0].board.grid[caster.board.idx(0, 9)], null);
+  assert.equal(target.board.pending.length, 2);
+  assert.equal(state.sides[1].board.pending[0].spec.w, 2);
+  assert.equal(state.sides[1].board.pending[0].spec.lvl, 2);
+  assert.equal(state.sides[1].board.pending[0].spec.only, 'fuego');
+  assert.equal(state.sides[1].board.pending[1].spec.element, 'naturaleza');
+});
+
+test('el servidor transmite y ejecuta los saltos de Dano', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'giliel'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.board.mana = 10;
+  caster.board.grid.fill(null);
+  for (let x = 2; x <= 4; x++) caster.board.grid[caster.board.idx(x, 6)] = caster.board.newGem('agua');
+  for (let x = 2; x <= 4; x++) caster.board.grid[caster.board.idx(x, 7)] = caster.board.newGem(['fuego', 'luz', 'naturaleza'][x - 2]);
+  const block = { kind: 'b', id: 777, x: 2, y: 4, w: 1, lvl: 2, ay: 0, flash: 0 };
+  caster.board.grid[caster.board.idx(2, 4)] = block;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'giliel-jumps', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  battle.update(0);
+  games.sendState(match);
+  const board = messages.at(-1).sides[0].board;
+  assert.equal(board.danoJumpsT, 3);
+  assert.equal(board.grid[caster.board.idx(2, 4)].lvl, 1);
+});
+
+test('el servidor ejecuta las garras de Ilika desde una casilla vacía', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'ilika'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.board.mana = 10;
+  caster.board.grid.fill(null);
+  caster.board.grid[caster.board.idx(2, 6)] = caster.board.newGem('agua');
+  caster.board.grid[caster.board.idx(4, 6)] =
+    { kind: 'b', id: 777, x: 4, y: 6, w: 1, lvl: 2, element: 'fuego', ay: 0, flash: 0 };
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'ilika-claws', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1, target: { x: 3, y: 5 } } });
+  games.sendState(match);
+  const board = messages.at(-1).sides[0].board;
+  assert.equal(board.grid[caster.board.idx(2, 6)], null);
+  assert.equal(board.grid[caster.board.idx(4, 6)].lvl, 1);
+});
+
+test('el servidor aplica la mejora a la altura de las garras amplias de Ilika', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'ilika'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.hero.sk[2] = 1;
+  caster.board.mana = 10;
+  caster.board.grid.fill(null);
+  caster.board.grid[caster.board.idx(3, 5)] = caster.board.newGem('agua');
+  caster.board.grid[caster.board.idx(3, 4)] = caster.board.newGem('fuego');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'ilika-sweep', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  const board = messages.at(-1).sides[0].board;
+  assert.equal(board.grid[caster.board.idx(3, 5)], null);
+  assert.equal(board.grid[caster.board.idx(3, 4)].e, 'fuego');
+});
+
+test('el servidor transmite la columna de luz de Solana con seis casillas', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'solana'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.board.mana = 10;
+  for (const side of battle.sides) { side.board.grid.fill(null); side.board.noRiseT = 20; }
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'solana-column', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  games.sendState(match);
+  const pending = messages.at(-1).sides[1].board.pending[0].spec;
+  assert.equal(pending.h, 6);
+  assert.equal(pending.lvl, 2);
+  assert.equal(pending.cover, 'luz');
+  assert.equal(pending.only, 'oscuridad');
+  for (let i = 0; i < 38; i++) battle.update(0.05);
+  games.sendState(match);
+  const cells = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(cells.length, 6);
+  assert.equal(new Set(cells.map(cell => cell.id)).size, 1);
+  assert.ok(cells.every(cell => cell.h === 6 && cell.lvl === 2 && cell.only === 'oscuridad'));
+});
+
+test('el servidor transmite una barra vertical de Inna y conserva sus tres casillas', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'inna'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.board.mana = 10;
+  for (const side of battle.sides) { side.board.grid.fill(null); side.board.noRiseT = 20; }
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'inna-vertical', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  const pending = messages.at(-1).sides[1].board.pending[0].spec;
+  assert.equal(pending.h, 3);
+  assert.equal(pending.only, 'fuego');
+  for (let i = 0; i < 38; i++) battle.update(0.05);
+  games.sendState(match);
+  const cells = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(cells.length, 3);
+  assert.equal(new Set(cells.map(cell => cell.id)).size, 1);
+  assert.ok(cells.every(cell => cell.h === 3 && cell.lvl === 2 && cell.only === 'fuego'));
+});
+
+test('el servidor transmite el cuadro enterrado y genera matas al mover fichas', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'gavin'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  for (const side of battle.sides) { side.board.grid.fill(null); side.board.noRiseT = 20; }
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'gavin-brushes', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  const spec = target.board.pending[0].spec;
+  spec.x = 3;
+  for (let y = 7; y < 12; y++) {
+    target.board.grid[target.board.idx(3, y)] = { kind: 'b', id: 100 + y, x: 3, y, w: 1, lvl: 1, ay: 0, flash: 0 };
+  }
+  target.board.grid[target.board.idx(5, 11)] = target.board.newGem('agua');
+  target.board.grid[target.board.idx(6, 11)] = target.board.newGem('luz');
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.pending[0].spec.buried, 'forming');
+  for (let i = 0; i < 32; i++) battle.update(0.05);
+  games.sendState(match);
+  const buried = messages.at(-1).sides[1].board.grid.find(cell => cell?.buried === 'fixed');
+  assert.ok(buried);
+  assert.equal(buried.lvl, 3);
+  games.action(players[1], { id: match.id, action: { type: 'swap', x: 5, y: 11, dx: 1, dy: 0 } });
+  games.sendState(match);
+  const brush = messages.at(-1).sides[1].board.grid.find(cell => cell?.brush);
+  assert.ok(brush);
+  assert.equal(brush.lvl, 3);
+  assert.ok(brush.y > buried.y);
+});
+
+test('el servidor transmite y ejecuta las sombras de Miriel después del aterrizaje', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'miriel'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], messages = [];
+  caster.board.mana = 10;
+  for (const side of battle.sides) { side.board.grid.fill(null); side.board.noRiseT = 20; }
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'miriel-shadows', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.pending[0].spec.multiplyStart, 'land');
+  for (let i = 0; i < 30; i++) battle.update(0.05);
+  games.sendState(match);
+  let blocks = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].multiplyOnLand, true);
+  for (let i = 0; i < 12; i++) battle.update(0.05);
+  games.sendState(match);
+  blocks = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].multiplyEvery, 0.5);
+  for (let i = 0; i < 20; i++) battle.update(0.05);
+  games.sendState(match);
+  blocks = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(blocks.length, 2);
+  assert.ok(blocks.every(block => block.element === 'oscuridad' && block.multiplyEvery === 0.5));
+});
+
+test('el servidor transmite y ejecuta la espada ascendente de Nyére', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'nyere'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  for (const side of battle.sides) { side.board.grid.fill(null); side.board.noRiseT = 20; }
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'nyere-tower', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.pending[0].spec.towerIn, 1);
+  for (let i = 0; i < 45; i++) battle.update(0.05);
+  games.sendState(match);
+  const blocks = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(blocks.length, 2);
+  const original = blocks.find(block => block.towerIn !== undefined);
+  assert.ok(original);
+  assert.equal(original.towerMembers.length, 1);
+  assert.equal(original.towerMembers[0], blocks.find(block => block.towerIn === undefined).id);
+});
+
+test('el servidor transmite y ejecuta las espadas gemelas de Nyére', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'nyere'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  for (const side of battle.sides) { side.board.grid.fill(null); side.board.noRiseT = 20; }
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'nyere-swords', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.pending.length, 2);
+  assert.ok(messages.at(-1).sides[1].board.pending.every(item => item.spec.multiplyStart === true));
+  for (let i = 0; i < 45; i++) battle.update(0.05);
+  games.sendState(match);
+  const blocks = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.ok(blocks.length >= 3);
+  assert.ok(blocks.every(block => typeof block.multiplyAt === 'number' && typeof block.multiplyUntil === 'number'));
+});
+
+test('el servidor valida y transmite el reflejo de Helliva', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'helliva'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  target.board.grid.fill(null);
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'helliva-mirror', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(caster.board.mana, 10);
+  target.board.grid[target.board.idx(1, 11)] =
+    { kind: 'b', id: 777, x: 1, y: 11, w: 1, lvl: 1, element: 'agua', manaDrainOwner: 0, ay: 0, flash: 0 };
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  const state = messages.at(-1);
+  assert.equal(state.sides[0].board.mana, 3);
+  assert.equal(state.sides[1].board.pending.length, 1);
+  const spec = state.sides[1].board.pending[0].spec;
+  assert.equal(spec.lvl, 2);
+  assert.equal(spec.manaDrainOwner, 0);
+  assert.ok(['agua', 'luz', 'oscuridad'].includes(spec.element));
+  assert.equal(spec.cover, spec.element);
+});
+
+test('el servidor valida el elemento y ejecuta el equilibrio de Helliva', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'helliva'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], rival = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  caster.board.grid.fill(null); rival.board.grid.fill(null);
+  for (let i = 0; i < 10; i++) caster.board.grid[i] = caster.board.newGem('fuego');
+  for (let i = 0; i < 10; i++) rival.board.grid[i] = rival.board.newGem('agua');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'helliva-balance', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1, target: { element: 'fuego' } } });
+  assert.equal(caster.board.mana, 10);
+  assert.equal(messages.at(-1).type, 'error');
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1, target: { element: 'oscuridad' } } });
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.grid.filter(cell => cell?.e === 'oscuridad').length, 8);
+  assert.equal(messages.at(-1).sides[0].board.mana, 5);
+  assert.equal(messages.at(-1).sides[1].board.grid.filter(cell => cell?.e === 'agua').length, 10);
+});
+
+test('el servidor transmite y ejecuta la joya de maná de Sua', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'sua'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'sua-jewel', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  games.sendState(match);
+  const spec = target.board.pending[0].spec;
+  assert.equal(messages.at(-1).sides[1].board.pending[0].spec.manaDrainOwner, 0);
+  target.board.grid.fill(null);
+  assert.equal(target.board.spawn(spec), true);
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.grid[spec.x].manaDrainOwner, 0);
+  caster.board.mana = 8; target.board.mana = 10;
+  target.board.unlock(target.board.at(spec.x, 0));
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.mana, 10);
+  assert.equal(messages.at(-1).sides[1].board.mana, 4);
+});
+
+test('el servidor transmite y ejecuta el intercambio de Sua', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'sua'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const caster = battle.sides[0], target = battle.sides[1], messages = [];
+  caster.board.mana = 10;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'sua-trade', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  battle.time = target.pendingPowers[0].at;
+  battle.update(0);
+  caster.board.mana = 0; target.board.mana = 0;
+  battle.gainMana(target, 2);
+  games.sendState(match);
+  const state = messages.at(-1);
+  assert.equal(state.sides[1].board.manaTradeT, 2);
+  assert.equal(state.sides[0].board.mana, state.sides[1].board.mana);
+  assert.ok(state.sides[0].board.mana > 0);
+});
+
+test('el servidor limpia y transmite la protección de Katyin', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'katyin'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[0].board, messages = [];
+  board.mana = 10;
+  board.blindT = 3;
+  const gem = board.at(0, 11);
+  gem.frozen = 2; gem.vineT = 3;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'katyin-protection', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  games.sendState(match);
+  const state = messages.at(-1).sides[0].board;
+  assert.equal(state.clarityT, 5);
+  assert.equal(state.blindT, 0);
+  assert.equal(state.grid[board.idx(0, 11)].frozen, 0);
+  assert.equal(state.grid[board.idx(0, 11)].vineT, undefined);
+});
+
+test('el servidor aplica y transmite la forja de Aithne', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'aithne'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const own = battle.sides[0].board, board = battle.sides[1].board, messages = [];
+  own.mana = 10;
+  own.grid.fill(null); board.grid.fill(null);
+  const positions = [[0, 3], [2, 3], [4, 3], [6, 3], [0, 5], [2, 5]];
+  for (const [x, y] of positions) own.grid[own.idx(x, y)] = own.newGem('fuego');
+  for (const [x, y] of positions.slice(0, 5)) board.grid[board.idx(x, y)] = board.newGem('fuego');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'aithne-forge', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(board.blocks().length, 0);
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const blocks = messages.at(-1).sides[1].board.grid.filter(cell => cell?.kind === 'b');
+  assert.equal(blocks.length, 2);
+  assert.ok(blocks.every(block => block.w === 1 && block.element === 'fuego'));
+  assert.equal(new Set(blocks.map(block => block.id)).size, 2);
+});
+
+test('el servidor aplica y transmite el talismán mayor de Dharani', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'dharani'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[0].board, messages = [];
+  board.mana = 10;
+  board.grid.fill(null);
+  const bar = { kind: 'b', id: 100, x: 0, y: 10, w: 2, lvl: 2, element: 'agua', ay: 0, flash: 0 };
+  board.grid[board.idx(0, 10)] = bar;
+  board.grid[board.idx(1, 10)] = bar;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'dharani', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  games.sendState(match);
+  const grid = messages.at(-1).sides[0].board.grid;
+  assert.equal(grid[board.idx(0, 10)].lvl, 1);
+  assert.equal(grid[board.idx(1, 10)].lvl, 1);
+  assert.equal(grid[board.idx(0, 10)].id, grid[board.idx(1, 10)].id);
+});
+
+test('el servidor aplica y transmite la cascada de Damia', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'damia'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  battle.sides[0].board.mana = 10;
+  const messages = [];
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'damia-waterfall', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  assert.equal(battle.sides[1].board.riseRushT, 0);
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[1].board.riseRushT, 3);
+});
+
+test('el servidor aplica y transmite Muralla de Brenton', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'brenton'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  for (const [x, y] of [[2, 8], [3, 9], [4, 10], [5, 10]]) board.grid[board.idx(x, y)] = board.newGem('agua');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'brenton-muralla', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(board.at(2, 8).kind, 'g');
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const grid = messages.at(-1).sides[1].board.grid;
+  const blocks = [[2, 8], [3, 9], [4, 10]].map(([x, y]) => grid[board.idx(x, y)]);
+  assert.ok(blocks.every(block => block.kind === 'b' && block.w === 1 && block.lvl === 1 &&
+    block.immune === 'oscuridad' && block.element === 'fuego'));
+  assert.equal(new Set(blocks.map(block => block.id)).size, 3);
+  assert.equal(grid[board.idx(5, 10)].kind, 'g');
+});
+
+test('el servidor aplica y transmite los tres aceros de Brenton', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'brenton'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  battle.rng.int = () => 0;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'brenton', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  assert.equal(board.blocks().length, 0);
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const grid = messages.at(-1).sides[1].board.grid;
+  const blocks = [9, 10, 11].map(y => grid[board.idx(0, y)]);
+  assert.ok(blocks.every(block => block.kind === 'b' && block.w === 1 && block.immune === 'oscuridad'));
+  assert.equal(new Set(blocks.map(block => block.id)).size, 3);
+});
+
+test('el servidor aplica y transmite la explosión de Calai', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'calai'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  for (const x of [0, 1]) board.grid[board.idx(x, 11)] = board.newGem('agua');
+  battle.rng.int = () => 0;
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'calai', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(board.at(0, 11).kind, 'g');
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const grid = messages.at(-1).sides[1].board.grid;
+  assert.equal(grid[board.idx(0, 11)].lvl, 2);
+  assert.equal(grid[board.idx(1, 11)].lvl, 1);
+  assert.equal(grid[board.idx(0, 11)].element, 'fuego');
+  assert.notEqual(grid[board.idx(0, 11)].id, grid[board.idx(1, 11)].id);
+});
+
+test('el servidor aplica y transmite los cuadros independientes del corte de Damia', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'damia'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  for (const x of [0, 2, 4]) board.grid[board.idx(x, 8)] = board.newGem('fuego');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'damia', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(board.at(0, 8).kind, 'g');
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const grid = messages.at(-1).sides[1].board.grid;
+  const blocks = [0, 2, 4].map(x => grid[board.idx(x, 8)]);
+  assert.ok(blocks.every(block => block.kind === 'b' && block.w === 1 && block.element === 'agua'));
+  assert.equal(new Set(blocks.map(block => block.id)).size, 3);
+  assert.equal(grid[board.idx(1, 8)], null);
+});
+
+test('el servidor transmite la barra vertical de Rawraq como un único bloque', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'rawraq'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  board.grid[board.idx(2, 8)] = board.newGem('agua');
+  board.grid[board.idx(2, 9)] = board.newGem('luz');
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'rawraq-vertical', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 2 } });
+  assert.equal(board.at(2, 8).kind, 'g');
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const grid = messages.at(-1).sides[1].board.grid;
+  const top = grid[board.idx(2, 8)], bottom = grid[board.idx(2, 9)];
+  assert.equal(top.id, bottom.id);
+  for (const cell of [top, bottom]) {
+    assert.deepEqual([cell.kind, cell.w, cell.h, cell.lvl, cell.cover, cell.element, cell.only], ['b', 1, 2, 2, 'fuego', 'fuego', 'agua']);
+  }
+});
+
+test('el servidor transmite la barra horizontal de Rawraq como un único bloque', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'rawraq'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[1].board, messages = [];
+  battle.sides[0].board.mana = 10;
+  board.grid.fill(null);
+  for (let x = 0; x < 7; x++) board.grid[board.idx(x, 8)] = board.newGem(['agua', 'fuego', 'luz', 'oscuridad', 'naturaleza'][x % 5]);
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'rawraq', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  assert.equal(board.at(0, 8).kind, 'g');
+  battle.time = battle.sides[1].pendingPowers[0].at;
+  battle.update(0);
+  games.sendState(match);
+  const row = messages.at(-1).sides[1].board.grid.slice(board.idx(0, 8), board.idx(0, 9));
+  assert.equal(row.length, 7);
+  assert.ok(row.every(block => block.kind === 'b' && block.w === 7 && block.id === row[0].id && block.element === 'fuego'));
+});
+
+test('el servidor aplica la excavación de Candance solo si hay cuadros válidos', () => {
+  const games = new Games({ ...emptyBattleIdentityDb });
+  clearInterval(games.timer);
+  const players = [{ id: 1 }, { id: 2 }];
+  const config = (name, hero) => ({ name, level: 1, clan: 'Sin clan', heroes: [makeHeroState(hero), makeHeroState('aodh')] });
+  const battle = new Battle(config('Uno', 'candance'), config('Dos', 'eira'), 0, 1);
+  battle.state = 'play';
+  const board = battle.sides[0].board, messages = [];
+  board.mana = 10; board.grid.fill(null);
+  games.connections.set(1, { socket: { readyState: 1, bufferedAmount: 0, send: data => messages.push(JSON.parse(data)) } });
+  const match = { id: 'candance', players, battle, slides: new Map(), finished: false,
+    countdown: 0, disconnected: new Map(), events: [] };
+  games.matches.set(match.id, match);
+  const cast = () => games.action(players[0], { id: match.id, action: { type: 'cast', slot: 1 } });
+  cast();
+  assert.equal(messages.at(-1).type, 'error');
+  assert.equal(board.mana, 10);
+  for (let x = 0; x < 2; x++) board.grid[board.idx(x, 11)] =
+    { kind: 'b', id: 20 + x, x, y: 11, w: 1, lvl: 2, element: 'agua', ay: 0, flash: 0 };
+  cast();
+  games.sendState(match);
+  assert.equal(messages.at(-1).sides[0].board.grid[board.idx(0, 11)].lvl, 1);
+  assert.equal(messages.at(-1).sides[0].board.grid[board.idx(1, 11)].lvl, 1);
 });
 
 test('el servidor sube una fila por pulsación y rechaza subidas al tope o durante pausas', () => {
