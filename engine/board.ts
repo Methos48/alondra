@@ -72,6 +72,8 @@ export class Board {
         if (l1 && l2 && l1.e === e && l2.e === e) continue;
         const u1 = a1 && a1[x], u2 = a2 && a2[x];
         if (u1 && u2 && u1.kind === 'g' && u2.kind === 'g' && u1.e === e && u2.e === e) continue;
+        const ul = a1 && a1[x - 1];
+        if (l1 && u1?.kind === 'g' && ul?.kind === 'g' && l1.e === e && u1.e === e && ul.e === e) continue;
         break;
       } while (guard < 14);
       row.push(this.newGem(e!));
@@ -171,6 +173,13 @@ export class Board {
           if (run.length >= 3) for (const ry of run) out.add(ry * W + x);
           run = g ? [y] : []; e = g ? g.e : null;
         }
+      }
+    }
+    for (let y = 0; y < H - 1; y++) for (let x = 0; x < W - 1; x++) {
+      const a = ok(x, y), b = ok(x + 1, y), c = ok(x, y + 1), d = ok(x + 1, y + 1);
+      if (a && b && c && d && a.e === b.e && a.e === c.e && a.e === d.e) {
+        out.add(this.idx(x, y)); out.add(this.idx(x + 1, y));
+        out.add(this.idx(x, y + 1)); out.add(this.idx(x + 1, y + 1));
       }
     }
     return out;

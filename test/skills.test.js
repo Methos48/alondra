@@ -36,6 +36,20 @@ function putBlock(board, x, y, options = {}) {
   return block;
 }
 
+test('un cuadrado 2x2 cuenta cuatro fichas y propaga la rotura como una línea normal', () => {
+  const battle = battleFor('eira');
+  const board = battle.sides[0].board;
+  board.grid.fill(null);
+  for (const [x, y] of [[0, 10], [1, 10], [0, 11], [1, 11]]) board.grid[board.idx(x, y)] = board.newGem('agua');
+  putBlock(board, 2, 11);
+  const resistant = putBlock(board, 3, 11, { lvl: 2 });
+  board.update(0);
+  assert.deepEqual(battle.events.filter(event => event.t === 'match').map(event => event.n), [4]);
+  assert.equal(board.at(2, 11).kind, 'g');
+  assert.equal(resistant.lvl, 1);
+  assert.equal(battle.events.filter(event => event.t === 'blockFree').length, 1);
+});
+
 test('una combinación propaga la rotura por los lados y se detiene en un bloque de dos niveles', () => {
   const battle = battleFor('eira');
   const board = battle.sides[0].board;
