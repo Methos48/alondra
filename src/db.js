@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { applyAccountAction, grantCombatRewards, newAccountProfile, normalizeAccountHeroProgress, rollTasks, unlockDevelopmentHeroes } from './account-profile.js';
 import { actualizarObjetoPrueba, comprarPiezaPrueba, crearEstadoComprasPrueba, DecoracionError,
   quitarObjetoPrueba, usarPiezaPrueba } from '../build/compras-prueba.js';
-import { emptyClanDecoration, normalizarEscudosClan, piezasClan, validClanDecoration } from '../build/clan-decoration.js';
+import { clanActionRoles, clanCan, clanCanAssignGuard, clanCanKick, clanGuardError, emptyClanDecoration, normalizarEscudosClan, piezasClan, validClanDecoration, validClanGuard, validClanRole } from '../build/clan-decoration.js';
 
 const scrypt = promisify(scryptCallback);
 const digest = token => createHash('sha256').update(token).digest('hex');
@@ -93,6 +93,28 @@ export class Database {
         user_id TEXT PRIMARY KEY REFERENCES clan_members(user_id) ON DELETE CASCADE,
         clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS clan_subleader_roles (
+        user_id TEXT NOT NULL REFERENCES clan_subleaders(user_id) ON DELETE CASCADE,
+        role TEXT NOT NULL, PRIMARY KEY (user_id, role)
+      );
+      CREATE TABLE IF NOT EXISTS clan_guard_members (
+        user_id TEXT PRIMARY KEY REFERENCES clan_members(user_id) ON DELETE CASCADE,
+        clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        guard TEXT NOT NULL CHECK (guard IN ('real','primera','segunda','tercera','cuarta','quinta'))
+      );
+      CREATE INDEX IF NOT EXISTS clan_guard_members_clan ON clan_guard_members(clan_id, guard);
+      CREATE TABLE IF NOT EXISTS clan_fights (
+        id TEXT PRIMARY KEY, clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        status TEXT NOT NULL, data_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS clan_fights_status ON clan_fights(status, clan_id);
+      CREATE TABLE IF NOT EXISTS clan_join_requests (
+        clan_id TEXT NOT NULL REFERENCES clans(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        PRIMARY KEY (clan_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS clan_join_requests_user ON clan_join_requests(user_id);
       CREATE TABLE IF NOT EXISTS clan_decorations (
         clan_id TEXT PRIMARY KEY REFERENCES clans(id) ON DELETE CASCADE,
         state_json TEXT NOT NULL
@@ -117,6 +139,8 @@ export class Database {
         PRIMARY KEY (user_a, user_b), CHECK (user_a < user_b)
       );
       CREATE INDEX IF NOT EXISTS friendships_b ON friendships(user_b);`);
+    this.db.prepare(`DELETE FROM clan_guard_members WHERE user_id IN (SELECT leader_id FROM clans)
+      OR (guard = 'real' AND user_id IN (SELECT user_id FROM clan_subleaders))`).run();
     const userColumns = new Set(this.db.prepare('PRAGMA table_info(users)').all().map(column => column.name));
     for (const column of ['combat_wins', 'combat_losses', 'combat_draws']) {
       if (!userColumns.has(column)) this.db.exec(`ALTER TABLE users ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
@@ -179,10 +203,15 @@ export class Database {
   }
 
   clanMembers(clanId) {
-    return this.db.prepare(`SELECT u.id, u.username,
+    const members = this.db.prepare(`SELECT u.id, u.username,
+      CASE WHEN c.leader_id = u.id THEN 'real' ELSE g.guard END AS guard,
       EXISTS(SELECT 1 FROM clan_subleaders s WHERE s.user_id = u.id AND s.clan_id = m.clan_id) AS subleader
       FROM clan_members m JOIN users u ON u.id = m.user_id
+      JOIN clans c ON c.id = m.clan_id
+      LEFT JOIN clan_guard_members g ON g.user_id = m.user_id AND g.clan_id = m.clan_id
       WHERE m.clan_id = ? ORDER BY m.joined_at, u.username_key`).all(clanId);
+    const roles = this.db.prepare('SELECT role FROM clan_subleader_roles WHERE user_id = ? ORDER BY role');
+    return members.map(member => ({ ...member, roles: roles.all(member.id).map(row => row.role) }));
   }
 
   listClans(query = '') {
@@ -214,18 +243,68 @@ export class Database {
       ).run(id, name, name.toLowerCase(), description, userId);
       if (!inserted.changes) return { error: 'Ya existe un clan con ese nombre' };
       this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, id);
+      this.db.prepare('DELETE FROM clan_join_requests WHERE user_id = ?').run(userId);
       return { id };
     });
   }
 
   joinClan(userId, clanId, maxMembers) {
     return this.transaction(() => {
-      if (this.clanOf(userId)) return { error: 'Ya perteneces a un clan' };
-      const clan = this.db.prepare('SELECT id FROM clans WHERE id = ?').get(clanId);
-      if (!clan) return { error: 'El clan ya no existe' };
-      const { total } = this.db.prepare('SELECT COUNT(*) AS total FROM clan_members WHERE clan_id = ?').get(clanId);
-      if (Number(total) >= maxMembers) return { error: 'El clan está lleno' };
+      const error = this.clanJoinError(userId, clanId, maxMembers);
+      if (error) return { error };
       this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, clanId);
+      this.db.prepare('DELETE FROM clan_join_requests WHERE user_id = ?').run(userId);
+      return { id: clanId };
+    });
+  }
+
+  clanJoinError(userId, clanId, maxMembers) {
+    if (this.clanOf(userId)) return 'Ya perteneces a un clan';
+    if (!this.db.prepare('SELECT id FROM clans WHERE id = ?').get(clanId)) return 'El clan ya no existe';
+    const { total } = this.db.prepare('SELECT COUNT(*) AS total FROM clan_members WHERE clan_id = ?').get(clanId);
+    return Number(total) >= maxMembers ? 'El clan está lleno' : null;
+  }
+
+  clanRequestsOf(userId) {
+    return this.db.prepare('SELECT clan_id FROM clan_join_requests WHERE user_id = ? ORDER BY clan_id')
+      .all(userId).map(row => row.clan_id);
+  }
+
+  clanRequestsFor(clanId) {
+    return this.db.prepare(`SELECT u.id, u.username FROM clan_join_requests r
+      JOIN users u ON u.id = r.user_id WHERE r.clan_id = ? ORDER BY r.created_at, u.username_key`).all(clanId);
+  }
+
+  requestClanJoin(userId, clanId, maxMembers) {
+    return this.transaction(() => {
+      const error = this.clanJoinError(userId, clanId, maxMembers);
+      if (error) return { error };
+      this.db.prepare('INSERT OR IGNORE INTO clan_join_requests (clan_id, user_id) VALUES (?,?)').run(clanId, userId);
+      return { id: clanId };
+    });
+  }
+
+  reviewClanRequest(reviewerId, clanId, userId, accept, maxMembers) {
+    return this.transaction(() => {
+      const clan = this.clanOf(reviewerId);
+      if (!clan || clan.id !== clanId) {
+        return { error: 'Solo el líder y los sublíderes pueden revisar solicitudes de su clan' };
+      }
+      const reviewer = this.clanMembers(clanId).find(member => member.id === reviewerId);
+      if (!clanCan(reviewer && { ...reviewer, leader: clan.leader_id === reviewerId }, accept ? 'accept_requests' : 'reject_requests')) {
+        return { error: 'No tienes el rol para aceptar o rechazar esta solicitud' };
+      }
+      if (!this.db.prepare('SELECT 1 FROM clan_join_requests WHERE clan_id = ? AND user_id = ?').get(clanId, userId)) {
+        return { error: 'La solicitud ya no existe' };
+      }
+      if (accept) {
+        const error = this.clanJoinError(userId, clanId, maxMembers);
+        if (error) return { error };
+        this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, clanId);
+        this.db.prepare('DELETE FROM clan_join_requests WHERE user_id = ?').run(userId);
+      } else {
+        this.db.prepare('DELETE FROM clan_join_requests WHERE clan_id = ? AND user_id = ?').run(clanId, userId);
+      }
       return { id: clanId };
     });
   }
@@ -237,11 +316,15 @@ export class Database {
       this.db.prepare('DELETE FROM clan_members WHERE user_id = ?').run(userId);
       const next = this.clanMembers(clan.id)[0];
       if (!next) {
-        this.db.prepare('DELETE FROM chat_messages WHERE channel = ?').run(`clan:${clan.id}`);
+        this.db.prepare('DELETE FROM chat_messages WHERE channel = ? OR channel LIKE ?').run(`clan:${clan.id}`, `guard:${clan.id}:%`);
         this.db.prepare('DELETE FROM clans WHERE id = ?').run(clan.id);
         return { id: clan.id, deleted: true };
       }
-      if (clan.leader_id === userId) this.db.prepare('UPDATE clans SET leader_id = ? WHERE id = ?').run(next.id, clan.id);
+      if (clan.leader_id === userId) {
+        this.db.prepare('UPDATE clans SET leader_id = ? WHERE id = ?').run(next.id, clan.id);
+        this.db.prepare('DELETE FROM clan_guard_members WHERE user_id = ?').run(next.id);
+        this.db.prepare('DELETE FROM clan_subleaders WHERE user_id = ?').run(next.id);
+      }
       return { id: clan.id, deleted: false };
     });
   }
@@ -262,8 +345,61 @@ export class Database {
       if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede nombrar sublíderes' };
       const member = this.clanMembers(clan.id).find(m => m.username === username && m.id !== userId);
       if (!member) return { error: 'Miembro de clan inválido' };
-      if (enabled) this.db.prepare('INSERT OR IGNORE INTO clan_subleaders (user_id, clan_id) VALUES (?,?)').run(member.id, clan.id);
-      else this.db.prepare('DELETE FROM clan_subleaders WHERE user_id = ?').run(member.id);
+      if (enabled) {
+        const members = this.clanMembers(clan.id).map(m => ({ ...m, leader: m.id === clan.leader_id }));
+        const error = clanGuardError(members, { ...member, leader: false, subleader: true }, member.guard);
+        if (error) return { error };
+        this.db.prepare('INSERT OR IGNORE INTO clan_subleaders (user_id, clan_id) VALUES (?,?)').run(member.id, clan.id);
+      } else {
+        this.db.prepare('DELETE FROM clan_subleaders WHERE user_id = ?').run(member.id);
+        if (member.subleader) this.db.prepare('DELETE FROM clan_guard_members WHERE user_id = ?').run(member.id);
+      }
+      return { id: clan.id };
+    });
+  }
+
+  setClanGuard(userId, username, guard) {
+    return this.transaction(() => {
+      if (guard !== null && !validClanGuard(guard)) return { error: 'Guardia inválida' };
+      const clan = this.clanOf(userId);
+      if (!clan) return { error: 'No perteneces a ningún clan' };
+      const members = this.clanMembers(clan.id).map(member => ({ ...member, leader: member.id === clan.leader_id }));
+      const actor = members.find(member => member.id === userId);
+      const target = members.find(member => member.username === username);
+      if (!target) return { error: 'El jugador ya no pertenece a este clan' };
+      if (!clanCanAssignGuard(actor, target, guard)) return { error: 'Solo el líder o el sublíder encargado pueden asignar miembros a esta guardia' };
+      const error = clanGuardError(members, target, guard);
+      if (error) return { error };
+      if (guard === null) this.db.prepare('DELETE FROM clan_guard_members WHERE user_id = ?').run(target.id);
+      else this.db.prepare(`INSERT INTO clan_guard_members (user_id, clan_id, guard) VALUES (?,?,?)
+        ON CONFLICT(user_id) DO UPDATE SET guard = excluded.guard`).run(target.id, clan.id, guard);
+      return { id: clan.id };
+    });
+  }
+
+  kickClanMember(userId, username) {
+    return this.transaction(() => {
+      const clan = this.clanOf(userId);
+      if (!clan) return { error: 'No perteneces a ningún clan' };
+      const members = this.clanMembers(clan.id).map(member => ({ ...member, leader: member.id === clan.leader_id }));
+      const actor = members.find(member => member.id === userId);
+      const target = members.find(member => member.username === username);
+      if (!target) return { error: 'El jugador ya no pertenece a este clan' };
+      if (!clanCanKick(actor, target)) return { error: 'No tienes permiso para expulsar a este jugador' };
+      this.db.prepare('DELETE FROM clan_members WHERE user_id = ?').run(target.id);
+      return { id: clan.id, member: { id: target.id, username: target.username } };
+    });
+  }
+
+  setClanRole(userId, username, role, enabled) {
+    return this.transaction(() => {
+      const clan = this.clanOf(userId);
+      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede asignar o quitar roles' };
+      if (!validClanRole(role) || typeof enabled !== 'boolean') return { error: 'Rol de clan inválido' };
+      const member = this.clanMembers(clan.id).find(member => member.username === username && member.id !== userId);
+      if (!member?.subleader) return { error: 'El jugador ya no es sublíder de este clan' };
+      if (enabled) this.db.prepare('INSERT OR IGNORE INTO clan_subleader_roles (user_id, role) VALUES (?,?)').run(member.id, role);
+      else this.db.prepare('DELETE FROM clan_subleader_roles WHERE user_id = ? AND role = ?').run(member.id, role);
       return { id: clan.id };
     });
   }
@@ -278,11 +414,14 @@ export class Database {
       if (previous) return previous.action_json === actionJson ? { id: clanId } : { error: 'Identificador de acción ya utilizado' };
       const state = this.clanDecoration(clanId);
       if (state.revision !== revision) return { error: 'La decoración cambió. Revisa el clan y vuelve a intentarlo' };
-      const editor = clan.leader_id === user.id || this.clanMembers(clanId).some(m => m.id === user.id && m.subleader);
-      if (action.type !== 'buy' && !editor) return { error: 'Solo el líder y los sublíderes pueden decorar el clan' };
+      const member = this.clanMembers(clanId).find(member => member.id === user.id);
+      const permissions = member && { ...member, leader: clan.leader_id === user.id };
       const profile = this.accountProfile(user);
       const working = { ...state, saldos: { ...profile.decoracionPrueba.saldos } };
       try {
+        if (clanActionRoles(state, action).some(role => !clanCan(permissions, role))) {
+          return { error: 'No tienes los roles necesarios para realizar este cambio en el clan' };
+        }
         if (action.type === 'buy' || action.type === 'use') {
           const piece = piezasClan.find(p => p.imagen === action.piece && p.categoria !== 'Aros');
           if (!piece) return { error: 'Artículo de clan inválido' };
@@ -316,7 +455,7 @@ export class Database {
       const clan = this.clanOf(userId);
       if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede disolver el clan' };
       const members = this.clanMembers(clan.id);
-      this.db.prepare('DELETE FROM chat_messages WHERE channel = ?').run(`clan:${clan.id}`);
+      this.db.prepare('DELETE FROM chat_messages WHERE channel = ? OR channel LIKE ?').run(`clan:${clan.id}`, `guard:${clan.id}:%`);
       this.db.prepare('DELETE FROM clans WHERE id = ?').run(clan.id);
       return { members };
     });
@@ -328,8 +467,13 @@ export class Database {
         RETURNING id, created_at`).get(channel, userId, text);
       this.db.prepare('DELETE FROM chat_messages WHERE channel = ? AND id <= ?').run(channel, row.id - keep);
       const user = this.db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
-      return { id: Number(row.id), username: user.username, text, at: row.created_at };
+      return this.chatMessage({ ...row, user_id: userId, username: user.username, text });
     });
+  }
+
+  chatMessage(row) {
+    return { id: Number(row.id), username: row.username, text: row.text, at: row.created_at,
+      photo: this.accountPhoto(row.user_id), clan: this.clanOf(row.user_id)?.name ?? 'Sin clan' };
   }
 
   deleteChannel(channel) {
@@ -337,9 +481,9 @@ export class Database {
   }
 
   chatHistory(channel, limit = 50) {
-    return this.db.prepare(`SELECT m.id, u.username, m.text, m.created_at FROM chat_messages m
+    return this.db.prepare(`SELECT m.id, m.user_id, u.username, m.text, m.created_at FROM chat_messages m
       JOIN users u ON u.id = m.user_id WHERE m.channel = ? ORDER BY m.id DESC LIMIT ?`).all(channel, limit)
-      .reverse().map(row => ({ id: Number(row.id), username: row.username, text: row.text, at: row.created_at }));
+      .reverse().map(row => this.chatMessage(row));
   }
 
   async register(username, password, device = null) {
@@ -540,7 +684,12 @@ export class Database {
     const team = this.db.prepare(`SELECT id, player_0, player_1, player_2, player_3, result, reason FROM team_matches
       WHERE id = ? AND (player_0 = ? OR player_1 = ? OR player_2 = ? OR player_3 = ?)`)
       .get(id, userId, userId, userId, userId);
-    if (!team) return null;
+    if (!team) {
+      const fight = this.clanFight(id);
+      if (!fight || fight.status !== 'finished') return null;
+      const side = fight.players.indexOf(userId);
+      return side < 0 ? null : { id, side, result: fight.result, reason: fight.reason, mode: 'clan' };
+    }
     return { id: team.id, side: team.player_0 === userId || team.player_2 === userId ? 0 : 1, result: team.result, reason: team.reason, mode: 'team' };
   }
 
@@ -555,6 +704,24 @@ export class Database {
       this.db.exec('ROLLBACK');
       throw error;
     }
+
+  }
+
+  clanFights(clanId = null) {
+    return this.db.prepare(`SELECT data_json FROM clan_fights
+      WHERE status IN ('pending','scheduled','playing') AND (? IS NULL OR clan_id = ?)`)
+      .all(clanId, clanId).map(row => JSON.parse(row.data_json));
+  }
+
+  clanFight(id) {
+    const row = this.db.prepare('SELECT data_json FROM clan_fights WHERE id = ?').get(id);
+    return row ? JSON.parse(row.data_json) : null;
+  }
+
+  saveClanFight(fight) {
+    this.db.prepare(`INSERT INTO clan_fights(id,clan_id,status,data_json) VALUES(?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET status=excluded.status,data_json=excluded.data_json`)
+      .run(fight.id, fight.clanId, fight.status, JSON.stringify(fight));
   }
 
   recordMatch(id, players, result, reason, ranked = false, progress = null) {

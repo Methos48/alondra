@@ -9,13 +9,21 @@ export const MANA_MAX = 10;
 export const MANA_COST = [0, 3, 5, 7]; // por tipo de poder (1-3)
 export const POWER_COOLDOWN = [0, 2, 5, 10];
 export const STAFF_MAX = 3;
+export function battleTargetIndex(side: number, count: number, alternate = false): number {
+  if (count > 4) return (side + (side % 2 === 0 ? 3 : count - 1)) % count;
+  return (side + (alternate && count === 4 ? count - 1 : 1)) % count;
+}
+export function battleAttackerIndex(side: number, count: number): number {
+  if (count > 4) return (side + (side % 2 === 0 ? 1 : count - 3)) % count;
+  return (side + count - 1) % count;
+}
 const ATTACK_DELAY = 1.1;
 const ALTERNATE_CHAIN = 1;
 const TEAM_COOLDOWN = 10;
 const HOSTILE_EFFECTS = new Set(['frz', 'frzG', 'frzCols', 'blind', 'shuf', 'cvB', 'cvE', 'silence', 'drain']);
 
 export interface HeroState { def: HeroDef; lvl: number; sk: number[] }
-export interface SideCfg { name: string; level: number; clan: string; heroes: [HeroState, HeroState]; ai?: number; medal?: string }
+export interface SideCfg { name: string; level: number; clan: string; photo?: string | null; heroes: [HeroState, HeroState]; ai?: number; medal?: string }
 export interface LastPower { heroId: string; idx: number; at: number }
 export interface PowerWarning { at: number; power: PowerSource }
 interface PendingPower extends PowerWarning { from: number; fx: Fx; multiplier: number }
@@ -63,10 +71,11 @@ export class Battle {
   events: BattleEvent[] = [];
   paused = false;
 
-  constructor(a: SideCfg, b: SideCfg, public fieldIdx: number, seed?: number, extra?: [SideCfg, SideCfg]) {
+  constructor(a: SideCfg, b: SideCfg, public fieldIdx: number, seed?: number, extra?: SideCfg[]) {
+    if (extra && ![2, 8, 16].includes(extra.length)) throw new Error('Cantidad de jugadores no admitida');
     this.rng = new Rng(seed);
     this.sides = [new Side(a, this.rng, 0), new Side(b, this.rng, 1)];
-    if (extra) this.sides.push(new Side(extra[0], this.rng, 2), new Side(extra[1], this.rng, 3));
+    if (extra) extra.forEach((cfg, i) => this.sides.push(new Side(cfg, this.rng, i + 2)));
     for (const s of this.sides) {
       const o = this.target(s);
       const sid = s.id;
@@ -94,7 +103,7 @@ export class Battle {
 
   private target(s: Side): Side {
     this.expireAlternate(s);
-    return this.sides[(s.id + (s.alternate && this.sides.length === 4 ? 3 : 1)) % this.sides.length];
+    return this.sides[battleTargetIndex(s.id, this.sides.length, s.alternate)];
   }
 
   private recordAttack(s: Side): void {
@@ -111,9 +120,9 @@ export class Battle {
   }
 
   helpAlly(s: Side): boolean {
-    if (this.sides.length !== 4 || this.state !== 'play' || this.paused || this.time < s.assistCooldownUntil) return false;
+    if (this.sides.length < 4 || this.state !== 'play' || this.paused || this.time < s.assistCooldownUntil) return false;
     s.assistCooldownUntil = this.time + TEAM_COOLDOWN;
-    const ally = this.sides[(s.id + 2) % 4].board;
+    const ally = this.sides[(s.id + 2) % this.sides.length].board;
     const height = ally.topRow();
     if (!height) return true;
     const y = H - height;
@@ -371,8 +380,8 @@ export class Battle {
     if (s.aiTimer > 0) return;
     s.aiTimer = (raw < 1 ? 2.4 : [0, 1.25, 0.8, 0.45][diff]) * (0.8 + this.rng.next() * 0.4);
     const b = s.board;
-    if (this.sides.length === 4) {
-      const ally = this.sides[(s.id + 2) % 4].board;
+    if (this.sides.length > 2) {
+      const ally = this.sides[(s.id + 2) % this.sides.length].board;
       if (ally.topRow() >= 7 && b.topRow() < 6 && this.rng.chance(0.35)) this.helpAlly(s);
       if (this.rng.chance(0.08)) this.selectAlternate(s);
     }
@@ -415,7 +424,7 @@ export class Battle {
 
   /** Datos para el panel "espía" del rival. */
   stackHeight(s: Side): number { return s.board.topRow(); }
-  timeLeft(): number { return Math.max(0, (this.sides.length === 4 ? TEAM_BATTLE_TIME : BATTLE_TIME) - this.time); }
+  timeLeft(): number { return Math.max(0, (this.sides.length > 2 ? TEAM_BATTLE_TIME : BATTLE_TIME) - this.time); }
 }
 
 export function makeHeroState(id: string, lvl = 1, sk?: number[]): HeroState {

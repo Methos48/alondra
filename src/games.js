@@ -4,6 +4,8 @@ import { Battle, makeHeroState } from '../build/battle.js';
 import { FIELDS, HERO_BY_ID } from '../build/data.js';
 import { H, W } from '../build/board.js';
 import { Social } from './social.js';
+import { Spectators } from './spectators.js';
+import { ClanFights } from './clan-fights.js';
 
 function validTeam(team) {
   return Array.isArray(team) && team.length === 2 &&
@@ -40,6 +42,8 @@ export class Games {
     this.authoritativeProfiles = options.authoritativeProfiles === true;
     this.lastTick = performance.now();
     this.social = new Social(this);
+    this.spectators = new Spectators(this);
+    this.clanFights = new ClanFights(this);
     this.timer = setInterval(() => this.tick(), 50);
   }
 
@@ -47,6 +51,7 @@ export class Games {
     this.tick();
     const previous = this.connections.get(user.id);
     if (previous) {
+      this.spectators.viewers.delete(user.id);
       this.removeCombat(user);
       const rematch = this.findRematch(user.id);
       if (rematch) this.cancelRematch(rematch, 'Un jugador cambió de conexión');
@@ -74,6 +79,7 @@ export class Games {
   disconnect(user, socket) {
     if (this.connections.get(user.id)?.socket !== socket) return;
     this.connections.delete(user.id);
+    this.spectators.viewers.delete(user.id);
     this.social.forget(user.id);
     this.social.presence(user);
     this.removeCombat(user);
@@ -102,7 +108,7 @@ export class Games {
   findTeamInvite(id) { return [...this.teamInvitations.values()].find(invite => invite.players.some(player => player.id === id)); }
   findTeamChallenge(id) { return [...this.teamChallenges.values()].find(challenge => challenge.teams.some(team => team.members.some(player => player.id === id))); }
   findRematch(id) { return [...this.rematches.values()].find(rematch => rematch.match.players.some(player => player.id === id)); }
-  busy(id) { return this.combatQueue.has(id) || !!this.findMatch(id) || !!this.findChallenge(id) || !!this.findTeam(id) || !!this.findTeamInvite(id) || !!this.findRematch(id); }
+  busy(id) { return this.spectators.viewers.has(id) || this.combatQueue.has(id) || !!this.findMatch(id) || !!this.findChallenge(id) || !!this.findTeam(id) || !!this.findTeamInvite(id) || !!this.findRematch(id); }
   to(user, message) { send(this.connections.get(user.id)?.socket, message); }
   broadcast(match, message) {
     const encoded = JSON.stringify(message);
@@ -116,6 +122,12 @@ export class Games {
 
   handle(user, message) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) return this.error(user, 'Mensaje inválido');
+    if (this.spectators.handle(user, message)) return;
+    if (this.clanFights.handle(user, message)) return;
+    if (this.spectators.viewers.has(user.id) &&
+        ['lobby.enter', 'team.lobby.enter', 'combat.join', 'rematch.send'].includes(message.type)) {
+      return this.error(user, 'Sal del modo espectador antes de jugar.');
+    }
     if (typeof message.type === 'string' && this.social.handle(user, message)) return;
     switch (message.type) {
       case 'lobby.leave': {
@@ -161,10 +173,15 @@ export class Games {
 
   error(user, message) { this.to(user, { type: 'error', message }); }
 
+  playerIdentity(user) {
+    return { username: user.username, photo: this.db.accountPhoto(user.id), clan: this.social.clanName(user.id) };
+  }
+
   listPlayers(user) {
     const players = [...this.connections.values()]
-      .filter(c => c.user.id !== user.id)
-      .map(c => ({ username: c.user.username, busy: !c.available || c.mode !== 'solo' || this.busy(c.user.id) }))
+      .filter(c => c.user.id !== user.id && !this.spectators.viewers.has(c.user.id))
+      .map(c => ({ ...this.playerIdentity(c.user),
+        busy: !c.available || c.mode !== 'solo' || this.busy(c.user.id) }))
       .sort((a, b) => a.username.localeCompare(b.username));
     this.to(user, { type: 'players.list', players });
   }
@@ -198,11 +215,12 @@ export class Games {
     const ownTeam = this.findTeam(user.id);
     const players = [...this.connections.values()]
       .filter(c => c.mode === 'team' && c.available && c.user.id !== user.id)
-      .map(c => ({ username: c.user.username, busy: this.busy(c.user.id) }))
+      .map(c => ({ ...this.playerIdentity(c.user), busy: this.busy(c.user.id) }))
       .sort((a, b) => a.username.localeCompare(b.username));
     const teams = [...this.teams.values()]
       .filter(team => team.id !== ownTeam?.id)
       .map(team => ({ id: team.id, name: team.members.map(member => member.username).join(' + '),
+        members: team.members.map(member => this.playerIdentity(member)),
         busy: !!this.findTeamChallenge(team.members[0].id) || team.members.some(member => !!this.findMatch(member.id)) }));
     this.to(user, { type: 'team.lobby.state', players, teams,
       team: ownTeam ? { id: ownTeam.id, leader: ownTeam.members[0].username, members: ownTeam.members.map(member => member.username) } : null });
@@ -251,8 +269,8 @@ export class Games {
     }
     const invite = { id: randomUUID(), players: [user, target.user], expires: performance.now() + this.challengeMs };
     this.teamInvitations.set(invite.id, invite);
-    this.to(user, { type: 'team.invite.sent', id: invite.id, username: target.user.username });
-    this.to(target.user, { type: 'team.invite.received', id: invite.id, username: user.username });
+    this.to(user, { type: 'team.invite.sent', id: invite.id, ...this.playerIdentity(target.user) });
+    this.to(target.user, { type: 'team.invite.received', id: invite.id, ...this.playerIdentity(user) });
     this.broadcastTeamLobby();
   }
 
@@ -291,6 +309,7 @@ export class Games {
     for (let i = 0; i < 2; i++) for (const player of challenge.teams[i].members) {
       this.to(player, { type: i === 0 ? 'team.challenge.sent' : 'team.challenge.received', id: challenge.id,
         name: challenge.teams[1 - i].members.map(member => member.username).join(' + '),
+        members: challenge.teams[1 - i].members.map(member => this.playerIdentity(member)),
         leader: challenge.teams[i].members[0].id === player.id });
     }
     this.broadcastTeamLobby();
@@ -350,8 +369,8 @@ export class Games {
       field: selection.field, level: selection.level, expires: performance.now() + this.challengeMs
     };
     this.challenges.set(challenge.id, challenge);
-    this.to(user, { type: 'challenge.sent', id: challenge.id, username: target.username, expiresInMs: this.challengeMs });
-    this.to(target, { type: 'challenge.received', id: challenge.id, username: user.username, expiresInMs: this.challengeMs });
+    this.to(user, { type: 'challenge.sent', id: challenge.id, ...this.playerIdentity(target), expiresInMs: this.challengeMs });
+    this.to(target, { type: 'challenge.received', id: challenge.id, ...this.playerIdentity(user), expiresInMs: this.challengeMs });
   }
 
   accept(user, message) {
@@ -534,6 +553,13 @@ export class Games {
         match.disconnected.size || match.battle.state !== 'play') return this.error(user, 'No puedes actuar ahora');
     const battle = match.battle;
     const side = battle.sides[match.players.findIndex(p => p.id === user.id)];
+    if (match.mode === 'clan') {
+      const fight = this.db.clanFight(match.id);
+      if (!fight || !this.db.clanMembers(match.clanId).some(member =>
+        member.id === user.id && member.guard === (side.id % 2 === 0 ? fight.from : fight.to))) {
+        return this.error(user, 'Ya no perteneces a la guardia participante.');
+      }
+    }
     const action = message.action;
     if (!action || typeof action !== 'object' || Array.isArray(action)) return this.error(user, 'Acción inválida');
     if (action.seq !== undefined) {
@@ -570,9 +596,9 @@ export class Games {
     } else if (action.type === 'raiseRow') {
       if (!battle.raiseRow(side)) this.error(user, 'No puedes subir: tablero al tope o subida bloqueada');
       else match.slides.delete(user.id);
-    } else if (action.type === 'targetGreen' && match.mode === 'team') {
+    } else if (action.type === 'targetGreen' && match.battle.sides.length > 2) {
       if (!battle.selectAlternate(side)) this.error(user, 'No puedes seleccionar ese rival ahora');
-    } else if (action.type === 'assistAlly' && match.mode === 'team') {
+    } else if (action.type === 'assistAlly' && match.battle.sides.length > 2) {
       if (!battle.helpAlly(side)) this.error(user, 'La ayuda al compañero está en recarga');
     } else if (action.type === 'message' && Number.isInteger(action.icon) && action.icon >= 0 && action.icon <= 4) {
       match.events.push({ t: 'message', side: side.id, icon: action.icon });
@@ -600,17 +626,19 @@ export class Games {
           stopped: drag.stopped || side.board.at(drag.x, drag.y) !== drag.cell } : null },
         pendingPowers: side.pendingPowers.map(({ at, power }) => ({ at, power })),
         heroes: side.heroes.map(h => ({ id: h.def.id, lvl: h.lvl, sk: h.sk })), board,
-        ...(match.mode === 'team' ? { teamLeader: match.teamLeaders.includes(match.players[side.id].id), teamControl: {
+        ...(match.battle.sides.length > 2 ? { teamLeader: match.teamLeaders?.includes(match.players[side.id].id) ?? false, teamControl: {
           alternate: side.alternate, alternateCooldownUntil: side.alternateCooldownUntil,
           assistCooldownUntil: side.assistCooldownUntil
         } } : {})
       };
     });
-    this.broadcast(match, {
+    const state = {
       type: 'battle.state', id: match.id, phase: match.finished ? 'finishing' : match.countdown > 0 ? 'countdown' : 'play',
       countdownMs: Math.max(0, Math.ceil(match.countdown)), paused: match.disconnected.size > 0,
       time: match.battle.time, sides, events: match.events
-    });
+    };
+    this.broadcast(match, state);
+    this.spectators.publish(match, state);
     match.events = [];
   }
 
@@ -618,6 +646,8 @@ export class Games {
     const now = performance.now();
     const dt = Math.min(0.05, Math.max(0, (now - this.lastTick) / 1000));
     this.lastTick = now;
+    this.spectators.tick(now);
+    this.clanFights.tick();
     if (this.combatDrawAt !== null && now >= this.combatDrawAt) this.drawCombat();
     else this.updateCombatQueue(now);
     for (const connection of this.connections.values()) {
@@ -646,7 +676,7 @@ export class Games {
       if (match.disconnected.size) {
         const expired = [...match.disconnected.entries()].filter(([, until]) => now >= until);
         if (expired.length) {
-          const disconnected = match.mode === 'team' ? expired : [...match.disconnected.entries()];
+          const disconnected = match.battle.sides.length > 2 ? expired : [...match.disconnected.entries()];
           const teams = new Set(disconnected.map(([id]) => match.players.findIndex(player => player.id === id) % 2));
           if (teams.size === 2) {
             match.reason = 'both_disconnected';
@@ -687,7 +717,12 @@ export class Games {
   async saveResult(match, now) {
     match.saving = true;
     try {
-      if (match.mode === 'team') await this.db.recordTeamMatch(match.id, match.players, match.battle.result, match.reason);
+      if (match.mode === 'clan') {
+        const fight = this.db.clanFight(match.id);
+        if (fight) this.clanFights.end(fight, match.battle.result, match.reason);
+        else console.warn('La partida de guardias terminó tras disolverse su clan:', match.id);
+      }
+      else if (match.mode === 'team') await this.db.recordTeamMatch(match.id, match.players, match.battle.result, match.reason);
       else {
         const progress = match.accountProgress ? {
           field: match.field, finishedAt: match.finishedAt,
@@ -700,9 +735,9 @@ export class Games {
       }
       for (const player of match.players) {
         const connection = this.connections.get(player.id);
-        if (connection) { connection.available = false; connection.lastMatch = match.mode === 'ranked' ? null : match.id; }
+        if (connection) { connection.available = false; connection.lastMatch = match.mode === 'ranked' || match.mode === 'clan' ? null : match.id; }
       }
-      if (match.mode !== 'ranked') this.recentMatches.set(match.id, {
+      if (match.mode !== 'ranked' && match.mode !== 'clan') this.recentMatches.set(match.id, {
         id: match.id, mode: match.mode ?? 'solo', field: match.field, players: match.players, teamLeaders: match.teamLeaders,
         configs: match.battle.sides.map(side => ({
           name: side.cfg.name, level: side.cfg.level, clan: side.cfg.clan,
@@ -711,6 +746,7 @@ export class Games {
         expires: performance.now() + 10 * 60 * 1000
       });
       this.broadcast(match, { type: 'battle.finished', id: match.id, result: match.battle.result, reason: match.reason });
+      this.spectators.finish(match);
       this.matches.delete(match.id);
     } catch (error) {
       console.error('No se pudo guardar el resultado del duelo:', error);
@@ -721,6 +757,7 @@ export class Games {
 
   close() {
     clearInterval(this.timer);
+    this.spectators.viewers.clear();
     const connections = [...this.connections.values()];
     this.connections.clear();
     for (const { socket } of connections) socket.terminate();

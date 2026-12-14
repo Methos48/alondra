@@ -1,5 +1,72 @@
 import { piezas, pixies, type PiezaClan } from './catalogo-tienda.js';
-import { crearEstadoComprasPrueba, estadoComprasPruebaValido, type DecoracionPrueba, type ObjetoPerfilPrueba } from './compras-prueba.js';
+import { crearEstadoComprasPrueba, DecoracionError, estadoComprasPruebaValido, type DecoracionPrueba, type ObjetoPerfilPrueba } from './compras-prueba.js';
+
+export const CLAN_ROLES = [
+  { id: 'accept_requests', label: 'Aceptar solicitudes' },
+  { id: 'reject_requests', label: 'Rechazar solicitudes' },
+  { id: 'kick_members', label: 'Expulsar miembros' },
+  { id: 'use_background', label: 'Usar o quitar fondos' },
+  { id: 'use_shield', label: 'Usar escudos' },
+  { id: 'place_decoration', label: 'Colocar decoraciones' },
+  { id: 'move_decoration', label: 'Mover decoraciones' },
+  { id: 'resize_decoration', label: 'Redimensionar decoraciones' },
+  { id: 'lock_decoration', label: 'Fijar o soltar decoraciones' },
+  { id: 'remove_decoration', label: 'Quitar decoraciones' },
+] as const;
+export type ClanRole = typeof CLAN_ROLES[number]['id'];
+
+export function validClanRole(value: unknown): value is ClanRole {
+  return CLAN_ROLES.some(role => role.id === value);
+}
+
+export function clanCan(member: { leader: boolean; subleader?: boolean; roles?: readonly ClanRole[] } | undefined, role: ClanRole): boolean {
+  return !!member && (member.leader || !!member.subleader && !!member.roles?.includes(role));
+}
+
+export const CLAN_GUARDS = [
+  { id: 'real', label: 'Real' },
+  { id: 'primera', label: 'Primera' },
+  { id: 'segunda', label: 'Segunda' },
+  { id: 'tercera', label: 'Tercera' },
+  { id: 'cuarta', label: 'Cuarta' },
+  { id: 'quinta', label: 'Quinta' },
+] as const;
+export type ClanGuard = typeof CLAN_GUARDS[number]['id'];
+export const CLAN_GUARD_MAX = 10;
+
+export interface ClanRosterMember {
+  username: string;
+  leader: boolean;
+  subleader?: boolean;
+  roles?: readonly ClanRole[];
+  guard?: ClanGuard | null;
+}
+
+export function validClanGuard(value: unknown): value is ClanGuard {
+  return CLAN_GUARDS.some(guard => guard.id === value);
+}
+
+export function clanCanKick(actor: ClanRosterMember | undefined, target: ClanRosterMember): boolean {
+  return !!actor && actor.username !== target.username && !target.leader &&
+    clanCan(actor, 'kick_members') && (actor.leader || !target.subleader);
+}
+
+export function clanCanAssignGuard(actor: ClanRosterMember | undefined, target: ClanRosterMember, guard: ClanGuard | null): boolean {
+  return !!actor && !target.leader && (actor.leader || !!actor.subleader && !!actor.guard && !target.subleader &&
+    (guard === actor.guard || guard === null && target.guard === actor.guard));
+}
+
+export function clanGuardError(members: readonly ClanRosterMember[], target: ClanRosterMember, guard: ClanGuard | null): string | null {
+  if (target.leader) return 'El líder encabeza Guardia Real y no puede cambiar de guardia.';
+  if (guard === null) return null;
+  if (target.subleader && guard === 'real') return 'Guardia Real está dirigida por el líder del clan.';
+  const others = members.filter(member => member.username !== target.username && member.guard === guard);
+  if (target.subleader) {
+    return others.some(member => member.subleader || member.leader) ? 'Esta guardia ya tiene un sublíder.' : null;
+  }
+  return others.filter(member => !member.subleader && !member.leader).length >= CLAN_GUARD_MAX - 1
+    ? 'Esta guardia ya tiene nueve miembros. El décimo puesto está reservado al encargado.' : null;
+}
 
 export const piezasClan: PiezaClan[] = [
   ...Array.from({ length: 6 }, (_, i): PiezaClan => ({
@@ -34,6 +101,31 @@ export type ClanAction =
   | { type: 'update'; object: ObjetoPerfilPrueba }
   | { type: 'remove'; piece: string; unit: number }
   | { type: 'clear_background' };
+
+export function clanActionRoles(state: ClanDecoration, action: ClanAction): ClanRole[] {
+  switch (action.type) {
+    case 'buy': return [];
+    case 'use': {
+      const piece = piezasClan.find(piece => piece.imagen === action.piece);
+      return [piece?.categoria === 'Paisajes' ? 'use_background' : piece?.categoria === 'Escudos' ? 'use_shield' : 'place_decoration'];
+    }
+    case 'remove': return ['remove_decoration'];
+    case 'clear_background': return ['use_background'];
+    case 'update': {
+      const object = action.object;
+      if (!object || typeof object !== 'object') throw new DecoracionError('Adorno inválido');
+      const current = state.decoracion.objetos.find(item => item.piezaId === object.piezaId && item.unidad === object.unidad);
+      if (!current) throw new DecoracionError('No se encontró el adorno en el clan.');
+      const roles: ClanRole[] = [];
+      if (current.x !== object.x || current.y !== object.y) roles.push('move_decoration');
+      if (current.ancho !== object.ancho) roles.push('resize_decoration');
+      if (current.bloqueado !== object.bloqueado) roles.push('lock_decoration');
+      if (!roles.length) throw new DecoracionError('El adorno no tiene cambios.');
+      return roles;
+    }
+    default: throw new DecoracionError('Acción de clan inválida');
+  }
+}
 
 export function emptyClanDecoration(): ClanDecoration {
   return { revision: 0, piezas: [], decoracion: { objetos: [] } };
