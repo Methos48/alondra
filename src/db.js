@@ -176,13 +176,13 @@ export class Database {
     return this.transaction(() => {
       const [a, b] = userId < otherId ? [userId, otherId] : [otherId, userId];
       const existing = this.friendship(userId, otherId);
-      if (existing?.status === 'accepted') return { error: 'Ya son amigos' };
-      if (existing?.requester === userId) return { error: 'Ya enviaste una solicitud a este jugador' };
+      if (existing?.status === 'accepted') return { error: 'Ya son amigos', errorCode: 'server.error.friend.alreadyFriends' };
+      if (existing?.requester === userId) return { error: 'Ya enviaste una solicitud a este jugador', errorCode: 'server.error.friend.alreadyRequested' };
       const count = id => Number(this.db.prepare(`SELECT COUNT(*) AS total FROM friendships
         WHERE (user_a = ? OR user_b = ?) AND status = 'accepted'`).get(id, id).total);
-      if (count(userId) >= maxFriends) return { error: `Puedes tener hasta ${maxFriends} amigos` };
+      if (count(userId) >= maxFriends) return { error: `Puedes tener hasta ${maxFriends} amigos`, errorCode: 'server.error.friend.limit', errorParams: { max: maxFriends } };
       if (existing) {
-        if (count(otherId) >= maxFriends) return { error: 'Ese jugador ya tiene el máximo de amigos' };
+        if (count(otherId) >= maxFriends) return { error: 'Ese jugador ya tiene el máximo de amigos', errorCode: 'server.error.friend.otherLimit' };
         this.db.prepare(`UPDATE friendships SET status = 'accepted' WHERE user_a = ? AND user_b = ?`).run(a, b);
         return { status: 'accepted' };
       }
@@ -236,12 +236,12 @@ export class Database {
 
   createClan(userId, name, description) {
     return this.transaction(() => {
-      if (this.clanOf(userId)) return { error: 'Ya perteneces a un clan' };
+      if (this.clanOf(userId)) return { error: 'Ya perteneces a un clan', errorCode: 'server.error.clan.alreadyMember' };
       const id = randomUUID();
       const inserted = this.db.prepare(
         'INSERT INTO clans (id, name, name_key, description, leader_id) VALUES (?,?,?,?,?) ON CONFLICT(name_key) DO NOTHING'
       ).run(id, name, name.toLowerCase(), description, userId);
-      if (!inserted.changes) return { error: 'Ya existe un clan con ese nombre' };
+      if (!inserted.changes) return { error: 'Ya existe un clan con ese nombre', errorCode: 'server.error.clan.nameTaken' };
       this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, id);
       this.db.prepare('DELETE FROM clan_join_requests WHERE user_id = ?').run(userId);
       return { id };
@@ -251,7 +251,7 @@ export class Database {
   joinClan(userId, clanId, maxMembers) {
     return this.transaction(() => {
       const error = this.clanJoinError(userId, clanId, maxMembers);
-      if (error) return { error };
+      if (error) return error;
       this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, clanId);
       this.db.prepare('DELETE FROM clan_join_requests WHERE user_id = ?').run(userId);
       return { id: clanId };
@@ -259,10 +259,10 @@ export class Database {
   }
 
   clanJoinError(userId, clanId, maxMembers) {
-    if (this.clanOf(userId)) return 'Ya perteneces a un clan';
-    if (!this.db.prepare('SELECT id FROM clans WHERE id = ?').get(clanId)) return 'El clan ya no existe';
+    if (this.clanOf(userId)) return { error: 'Ya perteneces a un clan', errorCode: 'server.error.clan.alreadyMember' };
+    if (!this.db.prepare('SELECT id FROM clans WHERE id = ?').get(clanId)) return { error: 'El clan ya no existe', errorCode: 'server.error.clan.missing' };
     const { total } = this.db.prepare('SELECT COUNT(*) AS total FROM clan_members WHERE clan_id = ?').get(clanId);
-    return Number(total) >= maxMembers ? 'El clan está lleno' : null;
+    return Number(total) >= maxMembers ? { error: 'El clan está lleno', errorCode: 'server.error.clan.full' } : null;
   }
 
   clanRequestsOf(userId) {
@@ -278,7 +278,7 @@ export class Database {
   requestClanJoin(userId, clanId, maxMembers) {
     return this.transaction(() => {
       const error = this.clanJoinError(userId, clanId, maxMembers);
-      if (error) return { error };
+      if (error) return error;
       this.db.prepare('INSERT OR IGNORE INTO clan_join_requests (clan_id, user_id) VALUES (?,?)').run(clanId, userId);
       return { id: clanId };
     });
@@ -288,18 +288,18 @@ export class Database {
     return this.transaction(() => {
       const clan = this.clanOf(reviewerId);
       if (!clan || clan.id !== clanId) {
-        return { error: 'Solo el líder y los sublíderes pueden revisar solicitudes de su clan' };
+        return { error: 'Solo el líder y los sublíderes pueden revisar solicitudes de su clan', errorCode: 'server.error.clan.reviewLeaders' };
       }
       const reviewer = this.clanMembers(clanId).find(member => member.id === reviewerId);
       if (!clanCan(reviewer && { ...reviewer, leader: clan.leader_id === reviewerId }, accept ? 'accept_requests' : 'reject_requests')) {
-        return { error: 'No tienes el rol para aceptar o rechazar esta solicitud' };
+        return { error: 'No tienes el rol para aceptar o rechazar esta solicitud', errorCode: 'server.error.clan.reviewPermission' };
       }
       if (!this.db.prepare('SELECT 1 FROM clan_join_requests WHERE clan_id = ? AND user_id = ?').get(clanId, userId)) {
-        return { error: 'La solicitud ya no existe' };
+        return { error: 'La solicitud ya no existe', errorCode: 'server.error.social.requestMissing' };
       }
       if (accept) {
         const error = this.clanJoinError(userId, clanId, maxMembers);
-        if (error) return { error };
+        if (error) return error;
         this.db.prepare('INSERT INTO clan_members (user_id, clan_id) VALUES (?,?)').run(userId, clanId);
         this.db.prepare('DELETE FROM clan_join_requests WHERE user_id = ?').run(userId);
       } else {
@@ -342,13 +342,13 @@ export class Database {
   setClanSubleader(userId, username, enabled) {
     return this.transaction(() => {
       const clan = this.clanOf(userId);
-      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede nombrar sublíderes' };
+      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede nombrar sublíderes', errorCode: 'server.error.clan.subleaderLeader' };
       const member = this.clanMembers(clan.id).find(m => m.username === username && m.id !== userId);
-      if (!member) return { error: 'Miembro de clan inválido' };
+      if (!member) return { error: 'Miembro de clan inválido', errorCode: 'server.error.clan.memberNotFound' };
       if (enabled) {
         const members = this.clanMembers(clan.id).map(m => ({ ...m, leader: m.id === clan.leader_id }));
         const error = clanGuardError(members, { ...member, leader: false, subleader: true }, member.guard);
-        if (error) return { error };
+        if (error) return error;
         this.db.prepare('INSERT OR IGNORE INTO clan_subleaders (user_id, clan_id) VALUES (?,?)').run(member.id, clan.id);
       } else {
         this.db.prepare('DELETE FROM clan_subleaders WHERE user_id = ?').run(member.id);
@@ -360,16 +360,16 @@ export class Database {
 
   setClanGuard(userId, username, guard) {
     return this.transaction(() => {
-      if (guard !== null && !validClanGuard(guard)) return { error: 'Guardia inválida' };
+      if (guard !== null && !validClanGuard(guard)) return { error: 'Guardia inválida', errorCode: 'server.error.clan.guardInvalid' };
       const clan = this.clanOf(userId);
-      if (!clan) return { error: 'No perteneces a ningún clan' };
+      if (!clan) return { error: 'No perteneces a ningún clan', errorCode: 'server.error.clan.notMember' };
       const members = this.clanMembers(clan.id).map(member => ({ ...member, leader: member.id === clan.leader_id }));
       const actor = members.find(member => member.id === userId);
       const target = members.find(member => member.username === username);
-      if (!target) return { error: 'El jugador ya no pertenece a este clan' };
-      if (!clanCanAssignGuard(actor, target, guard)) return { error: 'Solo el líder o el sublíder encargado pueden asignar miembros a esta guardia' };
+      if (!target) return { error: 'El jugador ya no pertenece a este clan', errorCode: 'server.error.clan.playerLeft' };
+      if (!clanCanAssignGuard(actor, target, guard)) return { error: 'Solo el líder o el sublíder encargado pueden asignar miembros a esta guardia', errorCode: 'server.error.clan.assignGuardPermission' };
       const error = clanGuardError(members, target, guard);
-      if (error) return { error };
+      if (error) return error;
       if (guard === null) this.db.prepare('DELETE FROM clan_guard_members WHERE user_id = ?').run(target.id);
       else this.db.prepare(`INSERT INTO clan_guard_members (user_id, clan_id, guard) VALUES (?,?,?)
         ON CONFLICT(user_id) DO UPDATE SET guard = excluded.guard`).run(target.id, clan.id, guard);
@@ -380,12 +380,12 @@ export class Database {
   kickClanMember(userId, username) {
     return this.transaction(() => {
       const clan = this.clanOf(userId);
-      if (!clan) return { error: 'No perteneces a ningún clan' };
+      if (!clan) return { error: 'No perteneces a ningún clan', errorCode: 'server.error.clan.notMember' };
       const members = this.clanMembers(clan.id).map(member => ({ ...member, leader: member.id === clan.leader_id }));
       const actor = members.find(member => member.id === userId);
       const target = members.find(member => member.username === username);
-      if (!target) return { error: 'El jugador ya no pertenece a este clan' };
-      if (!clanCanKick(actor, target)) return { error: 'No tienes permiso para expulsar a este jugador' };
+      if (!target) return { error: 'El jugador ya no pertenece a este clan', errorCode: 'server.error.clan.playerLeft' };
+      if (!clanCanKick(actor, target)) return { error: 'No tienes permiso para expulsar a este jugador', errorCode: 'server.error.clan.kickPermission' };
       this.db.prepare('DELETE FROM clan_members WHERE user_id = ?').run(target.id);
       return { id: clan.id, member: { id: target.id, username: target.username } };
     });
@@ -394,10 +394,10 @@ export class Database {
   setClanRole(userId, username, role, enabled) {
     return this.transaction(() => {
       const clan = this.clanOf(userId);
-      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede asignar o quitar roles' };
-      if (!validClanRole(role) || typeof enabled !== 'boolean') return { error: 'Rol de clan inválido' };
+      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede asignar o quitar roles', errorCode: 'server.error.clan.roleLeader' };
+      if (!validClanRole(role) || typeof enabled !== 'boolean') return { error: 'Rol de clan inválido', errorCode: 'server.error.clan.roleInvalid' };
       const member = this.clanMembers(clan.id).find(member => member.username === username && member.id !== userId);
-      if (!member?.subleader) return { error: 'El jugador ya no es sublíder de este clan' };
+      if (!member?.subleader) return { error: 'El jugador ya no es sublíder de este clan', errorCode: 'server.error.clan.notSubleader' };
       if (enabled) this.db.prepare('INSERT OR IGNORE INTO clan_subleader_roles (user_id, role) VALUES (?,?)').run(member.id, role);
       else this.db.prepare('DELETE FROM clan_subleader_roles WHERE user_id = ? AND role = ?').run(member.id, role);
       return { id: clan.id };
@@ -407,38 +407,38 @@ export class Database {
   clanDecorationAction(user, clanId, actionId, revision, action) {
     return this.transaction(() => {
       const clan = this.clanOf(user.id);
-      if (!clan || clan.id !== clanId) return { error: 'Ya no perteneces a este clan' };
+      if (!clan || clan.id !== clanId) return { error: 'Ya no perteneces a este clan', errorCode: 'server.error.clan.action.notMember' };
       const actionJson = JSON.stringify(action);
       const previous = this.db.prepare('SELECT action_json FROM clan_decoration_actions WHERE clan_id = ? AND user_id = ? AND action_id = ?')
         .get(clanId, user.id, actionId);
-      if (previous) return previous.action_json === actionJson ? { id: clanId } : { error: 'Identificador de acción ya utilizado' };
+      if (previous) return previous.action_json === actionJson ? { id: clanId } : { error: 'Identificador de acción ya utilizado', errorCode: 'server.error.clan.action.duplicate' };
       const state = this.clanDecoration(clanId);
-      if (state.revision !== revision) return { error: 'La decoración cambió. Revisa el clan y vuelve a intentarlo' };
+      if (state.revision !== revision) return { error: 'La decoración cambió. Revisa el clan y vuelve a intentarlo', errorCode: 'server.error.clan.action.revision' };
       const member = this.clanMembers(clanId).find(member => member.id === user.id);
       const permissions = member && { ...member, leader: clan.leader_id === user.id };
       const profile = this.accountProfile(user);
       const working = { ...state, saldos: { ...profile.decoracionPrueba.saldos } };
       try {
         if (clanActionRoles(state, action).some(role => !clanCan(permissions, role))) {
-          return { error: 'No tienes los roles necesarios para realizar este cambio en el clan' };
+          return { error: 'No tienes los roles necesarios para realizar este cambio en el clan', errorCode: 'server.error.clan.action.permissions' };
         }
         if (action.type === 'buy' || action.type === 'use') {
           const piece = piezasClan.find(p => p.imagen === action.piece && p.categoria !== 'Aros');
-          if (!piece) return { error: 'Artículo de clan inválido' };
+          if (!piece) return { error: 'Artículo de clan inválido', errorCode: 'server.error.clan.action.pieceInvalid' };
           if (action.type === 'buy') {
             const result = comprarPiezaPrueba(working, action.piece, profile, piezasClan);
-            if (result !== 'comprada') return { error: 'Oro insuficiente' };
+            if (result !== 'comprada') return { error: 'Oro insuficiente', errorCode: 'server.error.clan.action.insufficientGold' };
             this.db.prepare('UPDATE account_profiles SET profile_json = ?, revision = revision + 1 WHERE user_id = ?')
               .run(JSON.stringify(profile), user.id);
           } else usarPiezaPrueba(working, action.piece, action.unit, piezasClan);
         } else if (action.type === 'update') {
-          if (!action.object || typeof action.object !== 'object' || Array.isArray(action.object)) return { error: 'Adorno inválido' };
+          if (!action.object || typeof action.object !== 'object' || Array.isArray(action.object)) return { error: 'Adorno inválido', errorCode: 'server.error.clan.action.objectInvalid' };
           actualizarObjetoPrueba(working, action.object);
         } else if (action.type === 'remove') quitarObjetoPrueba(working, action.piece, action.unit);
         else if (action.type === 'clear_background') delete working.decoracion.paisaje;
-        else return { error: 'Acción de clan inválida' };
+        else return { error: 'Acción de clan inválida', errorCode: 'server.error.clan.actionInvalid' };
       } catch (error) {
-        if (error instanceof DecoracionError) return { error: error.message };
+        if (error instanceof DecoracionError) return { error: error.message, errorCode: error.errorCode };
         throw error;
       }
       state.revision++;
@@ -453,7 +453,7 @@ export class Database {
   dissolveClan(userId) {
     return this.transaction(() => {
       const clan = this.clanOf(userId);
-      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede disolver el clan' };
+      if (!clan || clan.leader_id !== userId) return { error: 'Solo el líder puede disolver el clan', errorCode: 'server.error.clan.dissolveLeader' };
       const members = this.clanMembers(clan.id);
       this.db.prepare('DELETE FROM chat_messages WHERE channel = ? OR channel LIKE ?').run(`clan:${clan.id}`, `guard:${clan.id}:%`);
       this.db.prepare('DELETE FROM clans WHERE id = ?').run(clan.id);
@@ -472,8 +472,9 @@ export class Database {
   }
 
   chatMessage(row) {
+    const clan = this.clanOf(row.user_id);
     return { id: Number(row.id), username: row.username, text: row.text, at: row.created_at,
-      photo: this.accountPhoto(row.user_id), clan: this.clanOf(row.user_id)?.name ?? 'Sin clan' };
+      photo: this.accountPhoto(row.user_id), clan: clan?.name ?? 'Sin clan', hasClan: !!clan };
   }
 
   deleteChannel(channel) {
@@ -543,7 +544,7 @@ export class Database {
       const inserted = this.db.prepare(`INSERT INTO sessions (token_hash, user_id, expires_at, password_authenticated, password_version)
         SELECT ?, id, ?, 1, password_version FROM users WHERE id = ? AND password_version = ?`)
         .run(digest(token), expires, user.id, user.passwordVersion);
-      if (!inserted.changes) throw Object.assign(new Error('La clave cambió; vuelve a entrar'), { status: 401 });
+      if (!inserted.changes) throw Object.assign(new Error('La clave cambió; vuelve a entrar'), { status: 401, errorCode: 'server.error.passwordChangedLogin' });
     } else {
       this.db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)')
         .run(digest(token), user.id, expires);
@@ -584,11 +585,11 @@ export class Database {
     return this.transaction(() => {
       const session = this.session(token);
       if (!session || session.id !== userId || !session.password_authenticated) {
-        throw Object.assign(new Error('Sesión inválida o vencida'), { status: 401 });
+        throw Object.assign(new Error('Sesión inválida o vencida'), { status: 401, errorCode: 'server.error.fdb6c1f182e66c92' });
       }
       const updated = this.db.prepare(`UPDATE users SET password_salt = ?, password_hash = ?, password_version = password_version + 1
         WHERE id = ? AND password_salt = ? AND password_hash = ?`).run(salt, hash, userId, user.password_salt, user.password_hash);
-      if (!updated.changes) throw Object.assign(new Error('La clave cambió; vuelve a intentarlo'), { status: 409 });
+      if (!updated.changes) throw Object.assign(new Error('La clave cambió; vuelve a intentarlo'), { status: 409, errorCode: 'server.error.passwordChangedRetry' });
       this.db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(userId, digest(token));
       this.db.prepare('UPDATE sessions SET password_version = password_version + 1 WHERE user_id = ? AND token_hash = ?')
         .run(userId, digest(token));
@@ -618,6 +619,7 @@ export class Database {
     profile.photo = this.accountPhoto(user.id);
     const clan = this.clanOf(user.id);
     profile.clan = clan?.name ?? 'Sin clan';
+    profile.hasClan = !!clan;
     profile.clanShield = clan ? this.clanDecoration(clan.id).decoracion.escudo : undefined;
     profile.team = profile.teams[profile.activeTeam];
     const today = Math.floor(Date.now() / 86400000);
@@ -648,7 +650,7 @@ export class Database {
         'SELECT action_json, result_json FROM account_profile_actions WHERE user_id = ? AND action_id = ?'
       ).get(user.id, actionId);
       if (previous) {
-        if (previous.action_json !== actionJson) throw Object.assign(new Error('Identificador de acción ya utilizado'), { status: 409 });
+        if (previous.action_json !== actionJson) throw Object.assign(new Error('Identificador de acción ya utilizado'), { status: 409, errorCode: 'server.error.clan.action.duplicate' });
         return { ...this.accountProfileSnapshot(user), result: JSON.parse(previous.result_json), replayed: true };
       }
       const profile = this.accountProfile(user);

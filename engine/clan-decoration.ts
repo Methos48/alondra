@@ -56,16 +56,26 @@ export function clanCanAssignGuard(actor: ClanRosterMember | undefined, target: 
     (guard === actor.guard || guard === null && target.guard === actor.guard));
 }
 
-export function clanGuardError(members: readonly ClanRosterMember[], target: ClanRosterMember, guard: ClanGuard | null): string | null {
-  if (target.leader) return 'El líder encabeza Guardia Real y no puede cambiar de guardia.';
+export const CLAN_GUARD_ERRORS = {
+  'server.error.clan.guardLeader': 'El líder encabeza Guardia Real y no puede cambiar de guardia.',
+  'server.error.clan.guardRoyal': 'Guardia Real está dirigida por el líder del clan.',
+  'server.error.clan.guardSubleader': 'Esta guardia ya tiene un sublíder.',
+  'server.error.clan.guardFull': 'Esta guardia ya tiene nueve miembros. El décimo puesto está reservado al encargado.',
+} as const;
+function guardError(errorCode: keyof typeof CLAN_GUARD_ERRORS): { error: string; errorCode: string } {
+  return { error: CLAN_GUARD_ERRORS[errorCode], errorCode };
+}
+
+export function clanGuardError(members: readonly ClanRosterMember[], target: ClanRosterMember, guard: ClanGuard | null): { error: string; errorCode: string } | null {
+  if (target.leader) return guardError('server.error.clan.guardLeader');
   if (guard === null) return null;
-  if (target.subleader && guard === 'real') return 'Guardia Real está dirigida por el líder del clan.';
+  if (target.subleader && guard === 'real') return guardError('server.error.clan.guardRoyal');
   const others = members.filter(member => member.username !== target.username && member.guard === guard);
   if (target.subleader) {
-    return others.some(member => member.subleader || member.leader) ? 'Esta guardia ya tiene un sublíder.' : null;
+    return others.some(member => member.subleader || member.leader) ? guardError('server.error.clan.guardSubleader') : null;
   }
   return others.filter(member => !member.subleader && !member.leader).length >= CLAN_GUARD_MAX - 1
-    ? 'Esta guardia ya tiene nueve miembros. El décimo puesto está reservado al encargado.' : null;
+    ? guardError('server.error.clan.guardFull') : null;
 }
 
 export const piezasClan: PiezaClan[] = [
@@ -113,17 +123,17 @@ export function clanActionRoles(state: ClanDecoration, action: ClanAction): Clan
     case 'clear_background': return ['use_background'];
     case 'update': {
       const object = action.object;
-      if (!object || typeof object !== 'object') throw new DecoracionError('Adorno inválido');
+      if (!object || typeof object !== 'object') throw new DecoracionError('server.error.clan.action.objectInvalid');
       const current = state.decoracion.objetos.find(item => item.piezaId === object.piezaId && item.unidad === object.unidad);
-      if (!current) throw new DecoracionError('No se encontró el adorno en el clan.');
+      if (!current) throw new DecoracionError('server.error.clan.action.objectMissing');
       const roles: ClanRole[] = [];
       if (current.x !== object.x || current.y !== object.y) roles.push('move_decoration');
       if (current.ancho !== object.ancho) roles.push('resize_decoration');
       if (current.bloqueado !== object.bloqueado) roles.push('lock_decoration');
-      if (!roles.length) throw new DecoracionError('El adorno no tiene cambios.');
+      if (!roles.length) throw new DecoracionError('server.error.clan.action.noChanges');
       return roles;
     }
-    default: throw new DecoracionError('Acción de clan inválida');
+    default: throw new DecoracionError('server.error.clan.actionInvalid');
   }
 }
 

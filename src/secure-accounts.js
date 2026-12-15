@@ -72,7 +72,7 @@ export class SecureAccounts {
         typeof body.username !== 'string' || !/^[A-Za-z0-9_]{1,20}$/.test(body.username) ||
         !strongPassword(body.password) || typeof body.country !== 'string' ||
         !isSupportedCountry(body.country) || typeof body.phone !== 'string' || !/^[0-9]{4,25}$/.test(body.phone)) {
-      throw Object.assign(new Error('Revisa los datos de registro y los requisitos de la clave'), { status: 400 });
+      throw Object.assign(new Error('Revisa los datos de registro y los requisitos de la clave'), { status: 400, errorCode: 'server.error.registrationInvalid' });
     }
     const salt = randomBytes(16).toString('hex');
     const hash = (await scrypt(body.password, salt, 64)).toString('hex');
@@ -96,7 +96,7 @@ export class SecureAccounts {
 
   async requestRecovery(email) {
     const key = emailKey(email);
-    if (!key) throw Object.assign(new Error('Correo inválido'), { status: 400 });
+    if (!key) throw Object.assign(new Error('Correo inválido'), { status: 400, errorCode: 'server.error.emailInvalid' });
     const account = this.db.db.prepare(`SELECT a.user_id, a.email, u.password_version FROM registered_accounts a
       JOIN users u ON u.id = a.user_id WHERE a.email_key = ?`).get(key);
     if (!account) return;

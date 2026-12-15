@@ -19,7 +19,20 @@ const catalog = () => piezas.filter(piece => piece.coleccion.startsWith('Colecci
 export const totalCartasCofre = (tier: TreasureTier): number =>
   COFRES[tier].heroes + categories.reduce((total, category) => total + COFRES[tier][category], 0);
 
-export class CofreError extends Error { readonly status = 400; }
+export const CHEST_ERRORS = {
+  'server.error.chest.invalid': 'Cofre inválido.',
+  'server.error.chest.gemsInsufficient': 'Gemas insuficientes.',
+  'server.error.chest.inventoryInvalid': 'Inventario de cartas inválido.',
+  'server.error.chest.catalogInsufficient': 'No hay suficientes cartas en el catálogo del cofre.',
+  'server.error.chest.selectionInvalid': 'Selección de carta inválida.',
+  'server.error.chest.inventoryFull': 'El inventario de cartas alcanzó su límite.',
+} as const;
+export class CofreError extends Error {
+  readonly status = 400;
+  constructor(readonly errorCode: keyof typeof CHEST_ERRORS) {
+    super(CHEST_ERRORS[errorCode]);
+  }
+}
 
 export function cartasPersonajesValidas(value: unknown): value is Record<string, number> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) &&
@@ -58,18 +71,18 @@ export function comprarCofre(profile: {
   owned?: Record<string, { lvl: number; xp: number; sk: number[]; cardProgress?: number; skillCardProgress?: number[] }>;
 },
   tier: number, random: (limit: number) => number = limit => Math.floor(Math.random() * limit)): CofreResult {
-  if (!Number.isInteger(tier) || tier < 0 || tier >= COFRES.length) throw new CofreError('Cofre inválido.');
+  if (!Number.isInteger(tier) || tier < 0 || tier >= COFRES.length) throw new CofreError('server.error.chest.invalid');
   const chest = COFRES[tier];
-  if (!Number.isSafeInteger(profile.gems) || profile.gems < chest.gems) throw new CofreError('Gemas insuficientes.');
+  if (!Number.isSafeInteger(profile.gems) || profile.gems < chest.gems) throw new CofreError('server.error.chest.gemsInsufficient');
   if (profile.cartasPersonajes !== undefined && !cartasPersonajesValidas(profile.cartasPersonajes)) {
-    throw new CofreError('Inventario de cartas inválido.');
+    throw new CofreError('server.error.chest.inventoryInvalid');
   }
   const cards: CofreCard[] = [];
   const pick = (pool: string[], count: number, type: CofreCard['type']) => {
-    if (pool.length < count) throw new CofreError('No hay suficientes cartas en el catálogo del cofre.');
+    if (pool.length < count) throw new CofreError('server.error.chest.catalogInsufficient');
     for (let i = 0; i < count; i++) {
       const index = random(pool.length);
-      if (!Number.isInteger(index) || index < 0 || index >= pool.length) throw new CofreError('Selección de carta inválida.');
+      if (!Number.isInteger(index) || index < 0 || index >= pool.length) throw new CofreError('server.error.chest.selectionInvalid');
       cards.push({ type, id: pool.splice(index, 1)[0] });
     }
   };
@@ -84,7 +97,7 @@ export function comprarCofre(profile: {
       continue;
     }
     const count = (counts[card.id] ?? 0) + 1;
-    if (!Number.isSafeInteger(count)) throw new CofreError('El inventario de cartas alcanzó su límite.');
+    if (!Number.isSafeInteger(count)) throw new CofreError('server.error.chest.inventoryFull');
     counts[card.id] = count;
   }
   profile.gems -= chest.gems;

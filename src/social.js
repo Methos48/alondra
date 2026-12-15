@@ -49,12 +49,28 @@ export class Social {
   }
 
   get db() { return this.games.db; }
-  error(user, message) { this.games.to(user, { type: 'social.error', message }); }
+  error(user, message, errorCode, errorParams) {
+    this.games.to(user, { type: 'social.error', message, ...(errorCode ? { errorCode } : {}), ...(errorParams ? { errorParams } : {}) });
+  }
   forget(userId) { this.lastChat.delete(userId); }
 
   clanName(userId) {
     try { return typeof this.db.clanOf === 'function' ? this.db.clanOf(userId)?.name ?? 'Sin clan' : 'Sin clan'; }
     catch { return 'Sin clan'; }
+  }
+
+  clanIdentity(userId) {
+    try {
+      if (typeof this.db.clanOf !== 'function') {
+        console.warn('No está disponible la consulta de afiliación de clan (clanOf).');
+        return { clan: 'Sin clan' };
+      }
+      const clan = this.db.clanOf(userId);
+      return { clan: clan?.name ?? 'Sin clan', hasClan: !!clan };
+    } catch (error) {
+      console.error('No se pudo consultar la afiliación de clan:', error);
+      return { clan: 'Sin clan' };
+    }
   }
 
   channel(user, value) {
@@ -81,30 +97,30 @@ export class Social {
 
   history(user, message) {
     const channel = this.channel(user, message.channel);
-    if (channel === null) return this.error(user, 'Canal de chat inválido');
+    if (channel === null) return this.error(user, 'Canal de chat inválido', 'server.error.social.channel');
     if (channel === '') return this.games.to(user, { type: 'chat.history', channel: 'clan', messages: [] });
     this.games.to(user, { type: 'chat.history', channel: message.channel, messages: this.db.chatHistory(channel) });
   }
 
   chat(user, message) {
     const channel = this.channel(user, message.channel);
-    if (channel === null) return this.error(user, 'Canal de chat inválido');
-    if (channel === '') return this.error(user, 'Únete a un clan para usar el chat del clan');
+    if (channel === null) return this.error(user, 'Canal de chat inválido', 'server.error.social.channel');
+    if (channel === '') return this.error(user, 'Únete a un clan para usar el chat del clan', 'server.error.social.joinClan');
     let guardTargets = null;
     if (channel.startsWith('guard:')) {
       const [, , guard, kind] = channel.split(':');
       const access = this.guardAccess(user, guard);
       if (!access || access.member.guard !== guard ||
           kind === 'notice' && !access.leader && !access.member.subleader) {
-        return this.error(user, 'Solo los miembros escriben en su guardia; los avisos los publica su encargado.');
+        return this.error(user, 'Solo los miembros escriben en su guardia; los avisos los publica su encargado.', 'server.error.social.guardWrite');
       }
       guardTargets = new Set(access.members.filter(member => member.guard === guard || member.id === access.clan.leader_id)
         .map(member => member.id));
     }
     const text = cleanText(message.text, CHAT_MAX_LENGTH);
-    if (!text) return this.error(user, `Escribe un mensaje de 1 a ${CHAT_MAX_LENGTH} caracteres`);
+    if (!text) return this.error(user, `Escribe un mensaje de 1 a ${CHAT_MAX_LENGTH} caracteres`, 'server.error.social.chatLength', { max: CHAT_MAX_LENGTH });
     const now = Date.now();
-    if (now - (this.lastChat.get(user.id) ?? 0) < CHAT_INTERVAL_MS) return this.error(user, 'Espera un momento antes de enviar otro mensaje');
+    if (now - (this.lastChat.get(user.id) ?? 0) < CHAT_INTERVAL_MS) return this.error(user, 'Espera un momento antes de enviar otro mensaje', 'server.error.social.chatRate');
     this.lastChat.set(user.id, now);
     const saved = this.db.addChat(channel, user.id, text);
     const encoded = JSON.stringify({ type: 'chat.message', channel: message.channel, message: saved });
@@ -128,7 +144,7 @@ export class Social {
     return { id: clan.id, name: clan.name, description: clan.description, max: CLAN_MAX_MEMBERS, members,
       requests: clanCan(permissions, 'accept_requests') || clanCan(permissions, 'reject_requests')
         ? this.db.clanRequestsFor(clan.id).map(request => ({ ...request, photo: this.db.accountPhoto(request.id),
-          clan: this.clanName(request.id) })) : [],
+          ...this.clanIdentity(request.id) })) : [],
       decoration: this.db.clanDecoration(clan.id) };
   }
 
@@ -144,27 +160,27 @@ export class Social {
 
   listClans(user, message) {
     const query = message.query === undefined ? '' : cleanText(message.query, 20);
-    if (query === null) return this.error(user, 'Búsqueda inválida');
+    if (query === null) return this.error(user, 'Búsqueda inválida', 'server.error.clan.searchInvalid');
     this.games.to(user, { type: 'clan.list', clans: this.db.listClans(query), max: CLAN_MAX_MEMBERS });
   }
 
   createClan(user, message) {
     const name = cleanText(message.name, 20);
     const description = message.description === undefined ? '' : cleanText(message.description, 120);
-    if (!name || !CLAN_NAME.test(name)) return this.error(user, 'Nombre del clan: 3 a 20 letras, números, espacios, guion o guion bajo');
-    if (description === null) return this.error(user, 'La descripción admite hasta 120 caracteres');
+    if (!name || !CLAN_NAME.test(name)) return this.error(user, 'Nombre del clan: 3 a 20 letras, números, espacios, guion o guion bajo', 'server.error.clan.nameInvalid');
+    if (description === null) return this.error(user, 'La descripción admite hasta 120 caracteres', 'server.error.clan.descriptionInvalid');
     const requested = this.db.clanRequestsOf(user.id);
     const result = this.db.createClan(user.id, name, description);
-    if (result.error) return this.error(user, result.error);
+    if (result.error) return this.error(user, result.error, result.errorCode, result.errorParams);
     this.sendClan(user);
     this.refreshPlayerFriends(user);
     for (const id of requested) this.refreshClan(id);
   }
 
   joinClan(user, message) {
-    if (typeof message.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(message.id)) return this.error(user, 'Clan inválido');
+    if (typeof message.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(message.id)) return this.error(user, 'Clan inválido', 'server.error.clan.invalid');
     const result = this.db.requestClanJoin(user.id, message.id, CLAN_MAX_MEMBERS);
-    if (result.error) return this.error(user, result.error);
+    if (result.error) return this.error(user, result.error, result.errorCode, result.errorParams);
     this.sendClan(user);
     this.refreshClan(result.id);
   }
@@ -172,19 +188,19 @@ export class Social {
   reviewClanRequest(user, message) {
     if (typeof message.id !== 'string' || !USER_ID.test(message.id) ||
         typeof message.userId !== 'string' || !USER_ID.test(message.userId) || typeof message.accept !== 'boolean') {
-      return this.error(user, 'Solicitud de clan inválida');
+      return this.error(user, 'Solicitud de clan inválida', 'server.error.clan.requestInvalid');
     }
     const requested = this.db.clanRequestsOf(message.userId);
     const result = this.db.reviewClanRequest(user.id, message.id, message.userId, message.accept, CLAN_MAX_MEMBERS);
     if (result.error) {
       this.sendClan(user);
-      return this.error(user, result.error);
+      return this.error(user, result.error, result.errorCode, result.errorParams);
     }
     const applicant = { id: message.userId };
     this.sendClan(applicant);
     if (message.accept) this.refreshPlayerFriends(applicant);
     for (const id of new Set([result.id, ...requested])) this.refreshClan(id);
-    this.games.to(applicant, { type: 'clan.notice', message: message.accept
+    this.games.to(applicant, { type: 'clan.notice', noticeCode: message.accept ? 'server.notice.clan.accepted' : 'server.notice.clan.rejected', message: message.accept
       ? 'Tu solicitud de ingreso al clan fue aceptada.' : 'Tu solicitud de ingreso al clan fue rechazada.' });
   }
 
@@ -192,7 +208,7 @@ export class Social {
     const clan = this.db.clanOf(user.id);
     const applicants = clan ? this.db.clanRequestsFor(clan.id) : [];
     const result = this.db.leaveClan(user.id);
-    if (!result) return this.error(user, 'No perteneces a ningún clan');
+    if (!result) return this.error(user, 'No perteneces a ningún clan', 'server.error.clan.notMember');
     this.sendClan(user);
     this.refreshPlayerFriends(user);
     if (!result.deleted) this.refreshClan(result.id);
@@ -204,12 +220,13 @@ export class Social {
         typeof message.actionId !== 'string' || !USER_ID.test(message.actionId) ||
         !Number.isSafeInteger(message.revision) || message.revision < 0 ||
         !message.action || typeof message.action !== 'object' || Array.isArray(message.action)) {
-      return this.error(user, 'Acción de clan inválida');
+      return this.error(user, 'Acción de clan inválida', 'server.error.clan.actionInvalid');
     }
     const result = this.db.clanDecorationAction(user, message.id, message.actionId, message.revision, message.action);
     if (result.error) {
       this.sendClan(user);
-      return this.games.to(user, { type: 'clan.action', actionId: message.actionId, error: result.error });
+      return this.games.to(user, { type: 'clan.action', actionId: message.actionId, error: result.error,
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}), ...(result.errorParams ? { errorParams: result.errorParams } : {}) });
     }
     this.refreshClan(result.id);
     this.games.to(user, { type: 'clan.action', actionId: message.actionId });
@@ -217,53 +234,53 @@ export class Social {
 
   subleader(user, message) {
     if (typeof message.username !== 'string' || !USERNAME.test(message.username) || typeof message.enabled !== 'boolean') {
-      return this.error(user, 'Sublíder inválido');
+      return this.error(user, 'Sublíder inválido', 'server.error.clan.subleaderInvalid');
     }
     const result = this.db.setClanSubleader(user.id, message.username, message.enabled);
-    if (result.error) return this.error(user, result.error);
+    if (result.error) return this.error(user, result.error, result.errorCode, result.errorParams);
     this.refreshClan(result.id);
   }
 
   setClanRole(user, message) {
     if (typeof message.username !== 'string' || !USERNAME.test(message.username) ||
-        !validClanRole(message.role) || typeof message.enabled !== 'boolean') return this.error(user, 'Rol de clan inválido');
+        !validClanRole(message.role) || typeof message.enabled !== 'boolean') return this.error(user, 'Rol de clan inválido', 'server.error.clan.roleInvalid');
     const result = this.db.setClanRole(user.id, message.username, message.role, message.enabled);
     if (result.error) {
       this.sendClan(user);
-      return this.error(user, result.error);
+      return this.error(user, result.error, result.errorCode, result.errorParams);
     }
     this.refreshClan(result.id);
   }
 
   setClanGuard(user, message) {
     if (typeof message.username !== 'string' || !USERNAME.test(message.username) ||
-        message.guard !== null && !validClanGuard(message.guard)) return this.error(user, 'Guardia inválida');
+        message.guard !== null && !validClanGuard(message.guard)) return this.error(user, 'Guardia inválida', 'server.error.clan.guardInvalid');
     const result = this.db.setClanGuard(user.id, message.username, message.guard);
     if (result.error) {
       this.sendClan(user);
-      return this.error(user, result.error);
+      return this.error(user, result.error, result.errorCode, result.errorParams);
     }
     this.refreshClan(result.id);
   }
 
   kickClanMember(user, message) {
-    if (typeof message.username !== 'string' || !USERNAME.test(message.username)) return this.error(user, 'Miembro inválido');
+    if (typeof message.username !== 'string' || !USERNAME.test(message.username)) return this.error(user, 'Miembro inválido', 'server.error.clan.memberInvalid');
     const result = this.db.kickClanMember(user.id, message.username);
     if (result.error) {
       this.sendClan(user);
-      return this.error(user, result.error);
+      return this.error(user, result.error, result.errorCode, result.errorParams);
     }
     this.sendClan(result.member);
     this.refreshPlayerFriends(result.member);
     this.refreshClan(result.id);
-    this.games.to(result.member, { type: 'clan.notice', message: 'Has sido expulsado del clan.' });
+    this.games.to(result.member, { type: 'clan.notice', noticeCode: 'server.notice.clan.kicked', message: 'Has sido expulsado del clan.' });
   }
 
   dissolveClan(user) {
     const clan = this.db.clanOf(user.id);
     const applicants = clan ? this.db.clanRequestsFor(clan.id) : [];
     const result = this.db.dissolveClan(user.id);
-    if (result.error) return this.error(user, result.error);
+    if (result.error) return this.error(user, result.error, result.errorCode, result.errorParams);
     for (const member of result.members) {
       if (this.games.connections.has(member.id)) this.sendClan(member);
       this.refreshPlayerFriends(member);
@@ -286,7 +303,7 @@ export class Social {
   sendFriends(user) {
     const friends = [], incoming = [], outgoing = [];
     for (const row of this.db.friendsOf(user.id)) {
-      const entry = { id: row.id, username: row.username, photo: this.db.accountPhoto(row.id), clan: this.clanName(row.id) };
+      const entry = { id: row.id, username: row.username, photo: this.db.accountPhoto(row.id), ...this.clanIdentity(row.id) };
       if (row.status === 'accepted') friends.push({ ...entry, online: this.games.connections.has(row.id) });
       else (row.requester === user.id ? outgoing : incoming).push(entry);
     }
@@ -303,23 +320,23 @@ export class Social {
 
   otherUser(user, message) {
     if (typeof message.id !== 'string' || !USER_ID.test(message.id) || message.id === user.id) {
-      this.error(user, 'Jugador inválido');
+      this.error(user, 'Jugador inválido', 'server.error.social.playerInvalid');
       return null;
     }
     return { id: message.id };
   }
 
   requestFriend(user, message) {
-    if (typeof message.username !== 'string' || !USERNAME.test(message.username)) return this.error(user, 'Nombre de jugador inválido');
+    if (typeof message.username !== 'string' || !USERNAME.test(message.username)) return this.error(user, 'Nombre de jugador inválido', 'server.error.social.usernameInvalid');
     const other = this.db.userByName(message.username);
-    if (!other) return this.error(user, `No existe el jugador ${message.username}`);
-    if (other.id === user.id) return this.error(user, 'No puedes agregarte a ti mismo');
+    if (!other) return this.error(user, `No existe el jugador ${message.username}`, 'server.error.social.playerMissing', { username: message.username });
+    if (other.id === user.id) return this.error(user, 'No puedes agregarte a ti mismo', 'server.error.social.friendSelf');
     const result = this.db.requestFriend(user.id, other.id, MAX_FRIENDS);
-    if (result.error) return this.error(user, result.error);
+    if (result.error) return this.error(user, result.error, result.errorCode, result.errorParams);
     const accepted = result.status === 'accepted';
-    this.games.to(user, { type: 'friend.notice', message: accepted
+    this.games.to(user, { type: 'friend.notice', noticeCode: accepted ? 'server.notice.friend.accepted' : 'server.notice.friend.sent', noticeParams: { username: other.username }, message: accepted
       ? `¡Ahora eres amigo de ${other.username}!` : `Invitación de amistad enviada a ${other.username}` });
-    this.games.to(other, { type: 'friend.notice', invite: !accepted, message: accepted
+    this.games.to(other, { type: 'friend.notice', invite: !accepted, noticeCode: accepted ? 'server.notice.friend.acceptedBy' : 'server.notice.friend.received', noticeParams: { username: user.username }, message: accepted
       ? `${user.username} aceptó tu invitación de amistad` : `${user.username} te invitó a ser su amigo. Revisa Chat › Privado` });
     this.refreshFriends(user, other);
   }
@@ -328,10 +345,10 @@ export class Social {
     const other = this.otherUser(user, message);
     if (!other) return;
     const current = this.db.friendship(user.id, other.id);
-    if (current?.status !== 'pending' || current.requester !== other.id) return this.error(user, 'La solicitud ya no existe');
+    if (current?.status !== 'pending' || current.requester !== other.id) return this.error(user, 'La solicitud ya no existe', 'server.error.social.requestMissing');
     const result = this.db.requestFriend(user.id, other.id, MAX_FRIENDS);
-    if (result.error) return this.error(user, result.error);
-    this.games.to(other, { type: 'friend.notice', message: `${user.username} aceptó tu invitación de amistad` });
+    if (result.error) return this.error(user, result.error, result.errorCode, result.errorParams);
+    this.games.to(other, { type: 'friend.notice', noticeCode: 'server.notice.friend.acceptedBy', noticeParams: { username: user.username }, message: `${user.username} aceptó tu invitación de amistad` });
     this.refreshFriends(user, other);
   }
 
@@ -339,7 +356,7 @@ export class Social {
   removeFriend(user, message) {
     const other = this.otherUser(user, message);
     if (!other) return;
-    if (!this.db.removeFriend(user.id, other.id)) return this.error(user, 'La amistad ya no existe');
+    if (!this.db.removeFriend(user.id, other.id)) return this.error(user, 'La amistad ya no existe', 'server.error.social.friendMissing');
     this.db.deleteChannel(dmChannel(user.id, other.id));
     this.refreshFriends(user, other);
   }
@@ -347,7 +364,7 @@ export class Social {
   canMessage(user, other) {
     const status = this.db.friendship(user.id, other.id)?.status;
     if (status === 'accepted' || status === 'pending') return true;
-    this.error(user, 'Solo puedes escribir a tus amigos o a jugadores con una solicitud de amistad pendiente');
+    this.error(user, 'Solo puedes escribir a tus amigos o a jugadores con una solicitud de amistad pendiente', 'server.error.social.dmRestricted');
     return false;
   }
 
@@ -361,9 +378,9 @@ export class Social {
     const other = this.otherUser(user, message);
     if (!other || !this.canMessage(user, other)) return;
     const text = cleanText(message.text, CHAT_MAX_LENGTH);
-    if (!text) return this.error(user, `Escribe un mensaje de 1 a ${CHAT_MAX_LENGTH} caracteres`);
+    if (!text) return this.error(user, `Escribe un mensaje de 1 a ${CHAT_MAX_LENGTH} caracteres`, 'server.error.social.chatLength', { max: CHAT_MAX_LENGTH });
     const now = Date.now();
-    if (now - (this.lastChat.get(user.id) ?? 0) < CHAT_INTERVAL_MS) return this.error(user, 'Espera un momento antes de enviar otro mensaje');
+    if (now - (this.lastChat.get(user.id) ?? 0) < CHAT_INTERVAL_MS) return this.error(user, 'Espera un momento antes de enviar otro mensaje', 'server.error.social.chatRate');
     this.lastChat.set(user.id, now);
     const saved = this.db.addChat(dmChannel(user.id, other.id), user.id, text);
     this.games.to(user, { type: 'dm.message', id: other.id, message: saved });

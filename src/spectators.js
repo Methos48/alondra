@@ -5,13 +5,13 @@ export class Spectators {
     this.lastCatalog = 0;
   }
 
-  error(user, message) { this.games.to(user, { type: 'watch.error', message }); }
+  error(user, message, errorCode) { this.games.to(user, { type: 'watch.error', message, errorCode }); }
 
   handle(user, message) {
     switch (message.type) {
       case 'watch.open':
         if (!this.viewers.has(user.id) && this.games.busy(user.id)) {
-          this.error(user, 'Sal de la cola, equipo o partida antes de observar.');
+          this.error(user, 'Sal de la cola, equipo o partida antes de observar.', 'server.error.watch.busy');
           return true;
         }
         this.viewers.set(user.id, { matchId: null, followId: null, clanFightId: null });
@@ -21,12 +21,12 @@ export class Spectators {
         return true;
       case 'watch.list':
         if (this.viewers.has(user.id)) this.catalog(user);
-        else this.error(user, 'Abre primero el modo espectador.');
+        else this.error(user, 'Abre primero el modo espectador.', 'server.error.watch.notOpen');
         return true;
       case 'watch.join': {
         const viewer = this.viewers.get(user.id);
         const match = this.games.matches.get(message.id);
-        if (!viewer || !match || match.finished || !this.canWatch(user, match)) this.error(user, 'La partida ya no está disponible.');
+        if (!viewer || !match || match.finished || !this.canWatch(user, match)) this.error(user, 'La partida ya no está disponible.', 'server.error.watch.unavailable');
         else {
           viewer.clanFightId = null;
           viewer.followId = null;
@@ -40,7 +40,7 @@ export class Spectators {
         const fight = typeof message.id === 'string' ? this.games.db.clanFight(message.id) : null;
         if (!viewer || !fight || !['scheduled', 'playing'].includes(fight.status) ||
             this.games.db.clanOf(user.id)?.id !== fight.clanId) {
-          this.error(user, 'La partida de guardias ya no está disponible.'); return true;
+          this.error(user, 'La partida de guardias ya no está disponible.', 'server.error.watch.guardUnavailable'); return true;
         }
         viewer.matchId = null; viewer.followId = null; viewer.clanFightId = fight.id;
         this.games.to(user, { type: 'watch.waiting', id: fight.id, startsAt: fight.startsAt });
@@ -52,7 +52,7 @@ export class Spectators {
         const viewer = this.viewers.get(user.id);
         const target = typeof message.username === 'string' ? this.candidates(user.id).find(player =>
           player.username.toLowerCase() === message.username.toLowerCase()) : null;
-        if (!viewer || !target) this.error(user, 'Selecciona un jugador de las listas de Combate o Duelo.');
+        if (!viewer || !target) this.error(user, 'Selecciona un jugador de las listas de Combate o Duelo.', 'server.error.watch.selectPlayer');
         else {
           viewer.clanFightId = null;
           viewer.followId = target.id;
@@ -122,7 +122,7 @@ export class Spectators {
       const user = { id };
       if (viewer.matchId === match.id && !this.canWatch(user, match)) {
         viewer.matchId = null; viewer.followId = null; viewer.clanFightId = null;
-        this.error(user, 'Ya no perteneces al clan de esta partida.'); continue;
+        this.error(user, 'Ya no perteneces al clan de esta partida.', 'server.error.watch.clanLeft'); continue;
       }
       if (!viewer.matchId && !match.finished && this.canWatch(user, match) &&
           (viewer.clanFightId === match.id || viewer.followId !== null)) {
@@ -149,7 +149,7 @@ export class Spectators {
         const fight = this.games.db.clanFight(viewer.clanFightId);
         if (!fight || !['scheduled', 'playing'].includes(fight.status) || this.games.db.clanOf(id)?.id !== fight.clanId) {
           viewer.clanFightId = null;
-          this.error({ id }, 'La partida de guardias ya no está disponible.');
+          this.error({ id }, 'La partida de guardias ya no está disponible.', 'server.error.watch.guardUnavailable');
         }
       }
       this.catalog({ id });

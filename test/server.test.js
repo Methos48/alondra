@@ -104,7 +104,10 @@ for (const size of [5, 9]) test(`guardias ${size}v${size}: encargados, programac
   const profile = structuredClone(db.accountProfile(users[0]));
   games.handle(users[1], { type: 'clan.fight.create', from: 'real', to: 'primera', size,
     players: users.slice(0, size).map(user => user.username) });
-  assert.ok(last(users[1], 'clan.fight.error'));
+  assert.equal(last(users[1], 'clan.fight.error').errorCode, 'server.error.fight.notLeader');
+  games.handle(users[0], { type: 'clan.fight.create', from: 'real', to: 'primera', size, players: [] });
+  assert.equal(last(users[0], 'clan.fight.error').errorCode, 'server.error.fight.roster');
+  assert.deepEqual(last(users[0], 'clan.fight.error').errorParams, { size });
   assert.equal(db.clanFights(clanId).length, 0);
   create();
   let fight = db.clanFights(clanId)[0];
@@ -122,7 +125,7 @@ for (const size of [5, 9]) test(`guardias ${size}v${size}: encargados, programac
   const viewer = users[size * 2], outsider = users.at(-1);
   for (const user of [viewer, outsider]) games.handle(user, { type: 'watch.open' });
   games.handle(outsider, { type: 'watch.wait', id: fight.id });
-  assert.ok(last(outsider, 'watch.error'));
+  assert.equal(last(outsider, 'watch.error').errorCode, 'server.error.watch.guardUnavailable');
   games.handle(viewer, { type: 'watch.wait', id: fight.id });
   assert.equal(last(viewer, 'watch.waiting').startsAt, fight.startsAt);
   games.clanFights.tick(fight.startsAt);
@@ -149,6 +152,8 @@ for (const size of [5, 9]) test(`guardias ${size}v${size}: encargados, programac
   games.handle(users[0], { type: 'battle.action', id: fight.id, action: { type: 'forfeit' } });
   games.tick();
   assert.equal(db.clanFight(fight.id).status, 'finished');
+  assert.equal(last(viewer, 'clan.fight.notice').noticeCode, 'server.notice.fight.forfeit');
+  assert.equal(last(viewer, 'clan.fight.notice').message, 'Terminó una partida amistosa de guardias: forfeit.');
   assert.equal(last(viewer, 'watch.finished').result, 'lose');
   assert.equal(db.match(fight.id, users[size * 2 - 1].id).side, size * 2 - 1);
   assert.equal(db.match(fight.id, outsider.id), null);
@@ -251,7 +256,7 @@ test('las listas de duelo envían fotos y clanes actuales de ambos integrantes',
     socket: { readyState: 1, bufferedAmount: 0, send(raw) { if (user.id === 0) messages.push(JSON.parse(raw)); }, terminate() {} } }));
   games.listPlayers(users[0]);
   assert.deepEqual(messages.at(-1).players, [
-    { username: 'Jugador1', photo, clan: 'Aurora', busy: false }, { username: 'Jugador2', photo: null, clan: 'Sin clan', busy: false },
+    { username: 'Jugador1', photo, clan: 'Aurora', hasClan: true, busy: false }, { username: 'Jugador2', photo: null, clan: 'Sin clan', hasClan: false, busy: false },
   ]);
   photos.set(1, null);
   clans.delete(1);
@@ -278,8 +283,42 @@ test('las listas de duelo envían fotos y clanes actuales de ambos integrantes',
   games.teams.set('rival', { id: 'rival', members: [users[1], users[2]] });
   games.sendTeamLobby(users[0]);
   assert.deepEqual(messages.at(-1).teams[0].members, [
-    { username: 'Jugador1', photo, clan: 'Aurora' }, { username: 'Jugador2', photo: null, clan: 'Sin clan' },
+    { username: 'Jugador1', photo, clan: 'Aurora', hasClan: true }, { username: 'Jugador2', photo: null, clan: 'Sin clan', hasClan: false },
   ]);
+});
+
+test('identidad de clan distingue nombre literal de ausencia en perfil, chat y partida', async t => {
+  const db = new Database(':memory:');
+  db.init();
+  const member = await db.loginByName('Miembro'), free = await db.loginByName('Libre');
+  const created = db.createClan(member.id, 'Sin clan', '');
+  assert.ok(!created.error);
+  const games = new Games(db);
+  clearInterval(games.timer);
+  t.after(() => { games.close(); db.close(); });
+  const received = [];
+  for (const user of [member, free]) games.connections.set(user.id, { user, available: true, mode: 'solo',
+    socket: { readyState: 1, bufferedAmount: 0, send(raw) { if (user === free) received.push(JSON.parse(raw)); }, terminate() {} } });
+
+  assert.equal(db.accountProfile(member).hasClan, true);
+  assert.equal(db.accountProfile(free).hasClan, false);
+  assert.deepEqual([member, free].map(user => games.playerIdentity(user).clan), ['Sin clan', 'Sin clan']);
+  assert.deepEqual([member, free].map(user => games.playerIdentity(user).hasClan), [true, false]);
+  db.addChat('global', member.id, 'hola');
+  db.addChat('global', free.id, 'hola');
+  assert.deepEqual(db.chatHistory('global').map(message => message.hasClan), [true, false]);
+
+  const cfg = user => ({ name: user.username, level: 1, clan: 'Sin clan',
+    heroes: [makeHeroState('eira'), makeHeroState('aodh')] });
+  const match = { id: 'prueba', players: [member, free], battle: new Battle(cfg(member), cfg(free), 0, 1),
+    countdown: 0, disconnected: new Map(), slides: new Map(), events: [] };
+  games.sendState(match);
+  assert.deepEqual(received.at(-1).sides.map(side => [side.clan, side.hasClan]),
+    [['Sin clan', true], ['Sin clan', false]]);
+  games.sendState(match, false);
+  assert.ok(received.at(-1).sides.every(side => !('hasClan' in side)));
+  db.dissolveClan(member.id);
+  assert.deepEqual(db.chatHistory('global').map(message => message.hasClan), [false, false]);
 });
 
 test('espectadores: seguir solo jugadores de las listas, entrar automáticamente y no participar en sorteos', t => {
@@ -520,7 +559,7 @@ test('la revancha requiere la aceptación de todos y conserva equipos y héroes'
 });
 
 test('se cancela la revancha si alguien la rechaza o se desconecta', async () => {
-  const games = new Games({ ...emptyBattleIdentityDb, recordMatch() {} });
+  const games = new Games({ ...emptyBattleIdentityDb, friendsOf() { return []; }, recordMatch() {} });
   clearInterval(games.timer);
   const players = [0, 1].map(id => ({ id, username: `J${id}` }));
   const messages = [[], []];
@@ -533,10 +572,13 @@ test('se cancela la revancha si alguien la rechaza o se desconecta', async () =>
   games.declineRematch(players[1], { id: messages[0].at(-1).id });
   assert.equal(games.rematches.size, 0);
   assert.match(messages[0].at(-1).reason, /rechazó/);
+  assert.equal(messages[0].at(-1).noticeCode, 'server.notice.game.rematchDeclined');
+  assert.deepEqual(messages[0].at(-1).noticeParams, { username: 'J1' });
   games.sendRematch(players[0], { id: match.id });
   games.disconnect(players[1], sockets[1]);
   assert.equal(games.rematches.size, 0);
   assert.match(messages[0].at(-1).reason, /desconectó/);
+  assert.equal(messages[0].at(-1).noticeCode, 'server.notice.game.playerDisconnected');
   games.sendRematch(players[0], { id: match.id });
   assert.equal(messages[0].at(-1).type, 'error');
 });
@@ -1682,6 +1724,7 @@ test('el servidor procesa el arrastre continuo sin atravesar obstáculos ni cont
   assert.equal(board.at(5, H - 1), gem);
   slide(5, 5, H - 1, 7);
   assert.equal(messages.at(-1).message, 'Acción inválida');
+  assert.equal(messages.at(-1).errorCode, 'server.error.game.actionInvalid');
 });
 
 test('el servidor confirma movimientos y transmite el mismo estado compacto a todos', () => {
@@ -1776,6 +1819,50 @@ async function setup(options = {}) {
     }
   };
 }
+
+test('errores HTTP incluyen código estable y conservan el mensaje anterior', async () => {
+  const app = await setup();
+  try {
+    const invalid = await app.request('/name-login', { username: 'no válido' });
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(invalid.body, {
+      error: 'Usuario: 1 a 20 letras, números o guion bajo',
+      errorCode: 'server.error.9d488f0990db4865',
+    });
+    const unauthorized = await app.request('/device-status', { device: 'a'.repeat(64) });
+    assert.equal(unauthorized.status, 401);
+    assert.deepEqual(unauthorized.body, {
+      error: 'Sesión inválida o vencida',
+      errorCode: 'server.error.fdb6c1f182e66c92',
+    });
+    const login = await app.request('/name-login', { username: 'Jugador' });
+    assert.equal(login.status, 200);
+    assert.equal(login.body.errorCode, undefined);
+  } finally { await app.close(); }
+});
+
+test('errores de acciones de cuenta y cofres llevan código y conservan el mensaje', async () => {
+  const app = await setup();
+  try {
+    const login = (await app.request('/name-login', { username: 'ErroresCuenta' })).body;
+    const action = (value, id = randomUUID()) => app.request('/account-profile/actions', { id, action: value }, login.token);
+    for (const [value, code, message] of [
+      [{ type: 'activate_team', team: 99 }, 'server.error.account.teamIndex', 'Equipo inválido'],
+      [{ type: 'set_sound', value: 'no' }, 'server.error.account.soundInvalid', 'Sonido inválido'],
+      [{ type: 'buy_chest', tier: 99 }, 'server.error.chest.invalid', 'Cofre inválido.'],
+      [{ type: 'buy_chest', tier: 0 }, 'server.error.chest.gemsInsufficient', 'Gemas insuficientes.'],
+    ]) {
+      const response = await action(value);
+      assert.equal(response.status, 400);
+      assert.deepEqual(response.body, { error: message, errorCode: code });
+    }
+    const id = randomUUID();
+    assert.equal((await action({ type: 'set_sound', value: false }, id)).status, 200);
+    const conflict = await action({ type: 'set_sound', value: true }, id);
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.errorCode, 'server.error.clan.action.duplicate');
+  } finally { await app.close(); }
+});
 
 test('una base anterior conserva el perfil al añadir la revisión', () => {
   const db = new Database(':memory:');
@@ -2165,14 +2252,20 @@ test('la decoración se guarda por cuenta y valida compras y modificaciones', as
       assert.equal(next.body.profile.gold, initial.gold - count * price.cantidad);
       assert.deepEqual(next.body.profile.decoracionPrueba.piezas, Array(count).fill(landscape));
     }
-    assert.equal((await action(b.token, { type: 'decor_use', piece: landscape, unit: 1 })).status, 400);
+    const notOwned = await action(b.token, { type: 'decor_use', piece: landscape, unit: 1 });
+    assert.equal(notOwned.status, 400);
+    assert.equal(notOwned.body.errorCode, 'server.error.decoration.notOwned');
+    assert.equal(notOwned.body.error, 'La pieza no pertenece a la biblioteca de prueba.');
     assert.deepEqual((await get(b.token)).piezas, []);
     assert.equal((await action(a.token, { type: 'decor_use', piece: landscape, unit: 1 })).status, 200);
     assert.equal((await action(a.token, { type: 'decor_buy', piece: furniture })).status, 200);
     assert.equal((await action(a.token, { type: 'decor_use', piece: furniture, unit: 1 })).status, 200);
     const object = { piezaId: furniture, unidad: 1, x: 0.3, y: 0.8, ancho: 0.5, bloqueado: true };
     assert.equal((await action(a.token, { type: 'decor_update', object })).status, 200);
-    assert.equal((await action(a.token, { type: 'decor_update', object: { ...object, x: 0.9 } })).status, 400);
+    const locked = await action(a.token, { type: 'decor_update', object: { ...object, x: 0.9 } });
+    assert.equal(locked.status, 400);
+    assert.equal(locked.body.errorCode, 'server.error.decoration.locked');
+    assert.equal(locked.body.error, 'Desfija el adorno antes de moverlo o cambiar su tamaño.');
     const anotherSession = (await app.request('/name-login', { username: 'DecorA' })).body;
     const saved = await get(anotherSession.token);
     assert.equal(saved.piezas.filter(piece => piece === landscape).length, 3);
@@ -2929,7 +3022,7 @@ test('reto real, cuenta de diez segundos, reconexión y resultado persistido', {
     const bob = await app.connect(b.token);
     alice.send({ type: 'players.list' });
     assert.deepEqual((await alice.wait('players.list', m => m.players.some(p => p.username === 'Beto'))).players,
-      [{ username: 'Beto', photo: null, clan: 'Sin clan', busy: false }]);
+      [{ username: 'Beto', photo: null, clan: 'Sin clan', hasClan: false, busy: false }]);
     alice.send({ type: 'challenge.send', username: 'beto', team, field: 0 });
     const incoming = await bob.wait('challenge.received');
     await alice.wait('challenge.sent');
@@ -3111,14 +3204,14 @@ test('dos equipos se forman, se retan y recuperan el resultado de una desconexi�
     const list = await clients[0].wait('team.lobby.state', m => m.team?.id === teamA.id && m.teams.some(t => t.id === teamB.id));
     assert.equal(list.teams.find(t => t.id === teamB.id).name, 'EquipoB1 + EquipoB2');
     assert.deepEqual(list.teams.find(t => t.id === teamB.id).members, [
-      { username: 'EquipoB1', photo: null, clan: 'Sin clan' }, { username: 'EquipoB2', photo: null, clan: 'Sin clan' },
+      { username: 'EquipoB1', photo: null, clan: 'Sin clan', hasClan: false }, { username: 'EquipoB2', photo: null, clan: 'Sin clan', hasClan: false },
     ]);
     clients[1].send({ type: 'team.challenge.send', teamId: teamB.id });
     await clients[1].wait('error', m => m.message.includes('disponible'));
     clients[0].send({ type: 'team.challenge.send', teamId: teamB.id });
     const incoming = await clients[2].wait('team.challenge.received');
     assert.deepEqual(incoming.members, [
-      { username: 'EquipoA1', photo: null, clan: 'Sin clan' }, { username: 'EquipoA2', photo: null, clan: 'Sin clan' },
+      { username: 'EquipoA1', photo: null, clan: 'Sin clan', hasClan: false }, { username: 'EquipoA2', photo: null, clan: 'Sin clan', hasClan: false },
     ]);
     clients[3].send({ type: 'team.challenge.accept', id: incoming.id });
     await clients[3].wait('error', m => m.message.includes('disponible'));
@@ -3221,6 +3314,12 @@ test('biblioteca de clan: compras compartidas, permisos, concurrencia y disoluci
     setTestGold(app.db, buyer, price.cantidad - 1);
     const insufficient = action(buyer, 0, { type: 'buy', piece: furniture.imagen });
     assert.match(insufficient.error, /Oro insuficiente/);
+    assert.equal(insufficient.errorCode, 'server.error.clan.action.insufficientGold');
+    const insufficientId = randomUUID();
+    second.send({ type: 'clan.decorate', id, actionId: insufficientId, revision: 0, action: { type: 'buy', piece: furniture.imagen } });
+    const rejectedPurchase = await second.wait('clan.action', m => m.actionId === insufficientId);
+    assert.equal(rejectedPurchase.error, 'Oro insuficiente');
+    assert.equal(rejectedPurchase.errorCode, 'server.error.clan.action.insufficientGold');
     assert.deepEqual(app.db.clanDecoration(id), clan.decoration);
     assert.equal(app.db.accountProfile(buyer).gold, price.cantidad - 1);
     const initial = setTestGold(app.db, buyer, 10000);
@@ -3249,7 +3348,15 @@ test('biblioteca de clan: compras compartidas, permisos, concurrencia y disoluci
     assert.deepEqual(app.db.clanDecoration(id).decoracion.objetos[0], object);
     assert.match(action(leader, 2, { type: 'update', object: { ...object, x: 0.9 } }).error, /cambió/);
     assert.equal(action(leader, 3, { type: 'update', object: { ...object, bloqueado: true } }).id, id);
-    assert.match(action(buyer, 4, { type: 'update', object: { ...object, bloqueado: true, ancho: 1 } }).error, /posición/);
+    const invalidPosition = action(buyer, 4, { type: 'update', object: { ...object, bloqueado: true, ancho: 1 } });
+    assert.match(invalidPosition.error, /posición/);
+    assert.equal(invalidPosition.errorCode, 'server.error.decoration.positionInvalid');
+    const invalidPositionId = randomUUID();
+    second.send({ type: 'clan.decorate', id, actionId: invalidPositionId, revision: 4,
+      action: { type: 'update', object: { ...object, bloqueado: true, ancho: 1 } } });
+    const rejectedPosition = await second.wait('clan.action', m => m.actionId === invalidPositionId);
+    assert.equal(rejectedPosition.error, invalidPosition.error);
+    assert.equal(rejectedPosition.errorCode, invalidPosition.errorCode);
     assert.equal(action(buyer, 4, { type: 'buy', piece: background.imagen }).id, id);
     const balance = app.db.accountProfile(buyer).gold;
     const backgroundPrice = obtenerPrecioPrueba(background.imagen, piezasClan).cantidad;
@@ -3407,10 +3514,14 @@ test('guardias de clan: líder en Real, encargado exclusivo, nueve miembros, mig
     assert.match(db.setClanGuard(outsider.id, sub.username, 'real').error, /No perteneces/);
     assert.match(db.setClanGuard(leader.id, outsider.username, 'real').error, /ya no pertenece/);
     assert.match(db.setClanGuard(leader.id, sub.username, 'inventada').error, /inválida/);
-    assert.match(db.setClanGuard(leader.id, sub.username, 'real').error, /dirigida por el líder/);
+    const royalGuard = db.setClanGuard(leader.id, sub.username, 'real');
+    assert.match(royalGuard.error, /dirigida por el líder/);
+    assert.equal(royalGuard.errorCode, 'server.error.clan.guardRoyal');
     assert.equal(db.setClanGuard(leader.id, sub.username, 'primera').id, id);
     assert.equal(db.setClanGuard(leader.id, otherSub.username, 'segunda').id, id);
-    assert.match(db.setClanGuard(leader.id, otherSub.username, 'primera').error, /ya tiene un sublíder/);
+    const guardTaken = db.setClanGuard(leader.id, otherSub.username, 'primera');
+    assert.match(guardTaken.error, /ya tiene un sublíder/);
+    assert.equal(guardTaken.errorCode, 'server.error.clan.guardSubleader');
     assert.equal(guard(otherSub), 'segunda');
     assert.match(db.setClanGuard(sub.id, otherSub.username, 'real').error, /encargado/);
     assert.match(db.setClanGuard(sub.id, leader.username, 'real').error, /encargado/);
@@ -3423,9 +3534,13 @@ test('guardias de clan: líder en Real, encargado exclusivo, nueve miembros, mig
     for (const member of members.slice(1, 9)) assert.equal(db.setClanGuard(sub.id, member.username, 'primera').id, id);
     assert.equal(roster().filter(member => member.guard === 'primera').length, 10);
     db.setClanGuard(leader.id, members[9].username, 'segunda');
-    assert.match(db.setClanGuard(sub.id, members[9].username, 'primera').error, /nueve miembros/);
+    const fullGuard = db.setClanGuard(sub.id, members[9].username, 'primera');
+    assert.match(fullGuard.error, /nueve miembros/);
+    assert.equal(fullGuard.errorCode, 'server.error.clan.guardFull');
     assert.equal(guard(members[9]), 'segunda');
-    assert.match(db.setClanSubleader(leader.id, members[0].username, true).error, /ya tiene un sublíder/);
+    const promotion = db.setClanSubleader(leader.id, members[0].username, true);
+    assert.match(promotion.error, /ya tiene un sublíder/);
+    assert.equal(promotion.errorCode, 'server.error.clan.guardSubleader');
     assert.equal(roster().find(member => member.id === members[0].id).subleader, 0);
     db.setClanRole(leader.id, sub.username, 'kick_members', true);
     db.close(); db = new Database(path, testDatabaseKey); db.init();
@@ -3543,7 +3658,9 @@ test('guardias y expulsión por WebSocket: sincroniza listas, rechaza privilegio
     assert.match((await sub.wait('social.error')).message, /permiso/);
     sub.send({ type: 'clan.kick', username: c.user.username });
     await member.wait('clan.info', message => message.clan === null);
-    assert.match((await member.wait('clan.notice')).message, /expulsado/);
+    const notice = await member.wait('clan.notice');
+    assert.match(notice.message, /expulsado/);
+    assert.equal(notice.noticeCode, 'server.notice.clan.kicked');
     await leader.wait('clan.info', message => message.clan?.members.length === 2);
     member.send({ type: 'chat.send', channel: 'clan', text: 'Ya no puedo escribir' });
     assert.match((await member.wait('social.error')).message, /Únete a un clan/);
@@ -3578,7 +3695,9 @@ test('solicitudes de clan: persistencia, permisos, cupo y limpieza al ingresar o
     db.setClanSubleader(leader.id, sub.username, true);
     db.setClanRole(leader.id, sub.username, 'accept_requests', true);
     db.setClanRole(leader.id, sub.username, 'reject_requests', true);
-    assert.match(db.reviewClanRequest(sub.id, id, applicant.id, true, 2).error, /lleno/);
+    const fullClan = db.reviewClanRequest(sub.id, id, applicant.id, true, 2);
+    assert.match(fullClan.error, /lleno/);
+    assert.equal(fullClan.errorCode, 'server.error.clan.full');
     assert.equal(db.clanRequestsFor(id).length, 1);
     assert.equal(db.clanOf(applicant.id), null);
     assert.equal(db.reviewClanRequest(sub.id, id, applicant.id, false, 30).id, id);
@@ -3619,7 +3738,7 @@ test('solicitudes de clan por WebSocket: estado pendiente, rechazo, reintento y 
     const pending = await applicant.wait('clan.info', m => m.outgoing?.includes(id));
     assert.equal(pending.clan, null);
     const received = await first.wait('clan.info', m => m.clan?.requests.some(r => r.id === c.user.id));
-    assert.deepEqual(received.clan.requests, [{ id: c.user.id, username: c.user.username, photo, clan: 'Sin clan' }]);
+    assert.deepEqual(received.clan.requests, [{ id: c.user.id, username: c.user.username, photo, clan: 'Sin clan', hasClan: false }]);
     sub.send({ type: 'clan.info' });
     assert.deepEqual((await sub.wait('clan.info', m => m.clan)).clan.requests, []);
     sub.send({ type: 'clan.request.review', id, userId: c.user.id, accept: true });
@@ -3629,7 +3748,9 @@ test('solicitudes de clan por WebSocket: estado pendiente, rechazo, reintento y 
     assert.equal(app.db.clanRequestsFor(id).length, 1);
     first.send({ type: 'clan.request.review', id, userId: c.user.id, accept: false });
     await applicant.wait('clan.info', m => m.clan === null && m.outgoing?.length === 0);
-    assert.match((await applicant.wait('clan.notice')).message, /rechazada/);
+    const rejected = await applicant.wait('clan.notice');
+    assert.match(rejected.message, /rechazada/);
+    assert.equal(rejected.noticeCode, 'server.notice.clan.rejected');
     applicant.send({ type: 'clan.join', id });
     await applicant.wait('clan.info', m => m.outgoing?.includes(id));
     first.send({ type: 'clan.subleader', username: b.user.username, enabled: true });
@@ -3653,7 +3774,9 @@ test('solicitudes de clan por WebSocket: estado pendiente, rechazo, reintento y 
     assert.deepEqual(joined.outgoing, []);
     assert.equal(joined.clan.members.length, 3);
     assert.equal(joined.clan.members.find(member => member.username === c.user.username).photo, photo);
-    assert.match((await applicant.wait('clan.notice')).message, /aceptada/);
+    const accepted = await applicant.wait('clan.notice');
+    assert.match(accepted.message, /aceptada/);
+    assert.equal(accepted.noticeCode, 'server.notice.clan.accepted');
     await first.wait('clan.info', m => m.clan?.members.length === 3 && !m.clan.requests.length);
   } finally { await app.close(); }
 });
@@ -3668,13 +3791,17 @@ test('clanes y chat: crear, unirse, chat general y de clan, salir y lobby.leave'
     first.send({ type: 'clan.info' });
     assert.equal((await first.wait('clan.info')).clan, null);
     first.send({ type: 'clan.create', name: 'x' });
-    assert.match((await first.wait('social.error')).message, /Nombre del clan/);
+    const invalidClanName = await first.wait('social.error');
+    assert.match(invalidClanName.message, /Nombre del clan/);
+    assert.equal(invalidClanName.errorCode, 'server.error.clan.nameInvalid');
     first.send({ type: 'clan.create', name: 'Los Halcones', description: 'Clan de prueba' });
     const created = (await first.wait('clan.info', m => m.clan)).clan;
     assert.equal(created.name, 'Los Halcones');
     assert.deepEqual(created.members, [{ username: 'ClanA', leader: true, subleader: false, roles: [], guard: 'real', online: true, photo: null }]);
     second.send({ type: 'clan.create', name: 'los halcones' });
-    assert.match((await second.wait('social.error')).message, /Ya existe/);
+    const takenClanName = await second.wait('social.error');
+    assert.match(takenClanName.message, /Ya existe/);
+    assert.equal(takenClanName.errorCode, 'server.error.clan.nameTaken');
     second.send({ type: 'clan.list', query: 'halc' });
     const list = (await second.wait('clan.list')).clans;
     assert.deepEqual(list.map(c => [c.name, c.members]), [['Los Halcones', 1]]);
@@ -3740,22 +3867,50 @@ test('amigos y privados: solicitud, aceptar, mensajes, presencia y eliminar', as
     const b = (await app.request('/name-login', { username: 'AmigoB' })).body;
     const first = await app.connect(a.token);
     const second = await app.connect(b.token);
+    const friendLimit = app.db.requestFriend(a.user.id, b.user.id, 0);
+    assert.equal(friendLimit.error, 'Puedes tener hasta 0 amigos');
+    assert.equal(friendLimit.errorCode, 'server.error.friend.limit');
+    assert.deepEqual(friendLimit.errorParams, { max: 0 });
     first.send({ type: 'friend.request', username: 'AmigoA' });
-    assert.match((await first.wait('social.error')).message, /ti mismo/);
+    const selfError = await first.wait('social.error');
+    assert.match(selfError.message, /ti mismo/);
+    assert.equal(selfError.errorCode, 'server.error.social.friendSelf');
     first.send({ type: 'friend.request', username: 'NoExiste' });
-    assert.match((await first.wait('social.error')).message, /No existe/);
+    const missingError = await first.wait('social.error');
+    assert.equal(missingError.message, 'No existe el jugador NoExiste');
+    assert.equal(missingError.errorCode, 'server.error.social.playerMissing');
+    assert.deepEqual(missingError.errorParams, { username: 'NoExiste' });
     first.send({ type: 'dm.send', id: b.user.id, text: 'hola' });
-    assert.match((await first.wait('social.error')).message, /amigos/);
+    const restrictedError = await first.wait('social.error');
+    assert.match(restrictedError.message, /amigos/);
+    assert.equal(restrictedError.errorCode, 'server.error.social.dmRestricted');
+    first.send({ type: 'chat.send', channel: 'global', text: '' });
+    const lengthError = await first.wait('social.error');
+    assert.equal(lengthError.message, 'Escribe un mensaje de 1 a 200 caracteres');
+    assert.equal(lengthError.errorCode, 'server.error.social.chatLength');
+    assert.deepEqual(lengthError.errorParams, { max: 200 });
     first.send({ type: 'friend.request', username: 'amigob' });
-    assert.match((await first.wait('friend.notice')).message, /enviada a AmigoB/);
+    const sentNotice = await first.wait('friend.notice');
+    assert.match(sentNotice.message, /enviada a AmigoB/);
+    assert.equal(sentNotice.noticeCode, 'server.notice.friend.sent');
+    assert.deepEqual(sentNotice.noticeParams, { username: 'AmigoB' });
     const invite = await second.wait('friend.notice');
     assert.equal(invite.invite, true);
     assert.match(invite.message, /AmigoA te invitó/);
-    assert.deepEqual((await first.wait('friend.list', m => m.outgoing.length)).outgoing, [{ id: b.user.id, username: 'AmigoB', photo: null, clan: 'Sin clan' }]);
-    assert.deepEqual((await second.wait('friend.list', m => m.incoming.length)).incoming, [{ id: a.user.id, username: 'AmigoA', photo: null, clan: 'Sin clan' }]);
+    assert.equal(invite.noticeCode, 'server.notice.friend.received');
+    assert.deepEqual(invite.noticeParams, { username: 'AmigoA' });
+    assert.deepEqual((await first.wait('friend.list', m => m.outgoing.length)).outgoing, [{ id: b.user.id, username: 'AmigoB', photo: null, clan: 'Sin clan', hasClan: false }]);
+    assert.deepEqual((await second.wait('friend.list', m => m.incoming.length)).incoming, [{ id: a.user.id, username: 'AmigoA', photo: null, clan: 'Sin clan', hasClan: false }]);
+    first.send({ type: 'friend.request', username: 'AmigoB' });
+    const repeatedRequest = await first.wait('social.error');
+    assert.equal(repeatedRequest.message, 'Ya enviaste una solicitud a este jugador');
+    assert.equal(repeatedRequest.errorCode, 'server.error.friend.alreadyRequested');
     second.send({ type: 'friend.accept', id: a.user.id });
-    assert.match((await first.wait('friend.notice')).message, /AmigoB aceptó/);
-    assert.deepEqual((await second.wait('friend.list', m => m.friends.length)).friends, [{ id: a.user.id, username: 'AmigoA', photo: null, clan: 'Sin clan', online: true }]);
+    const acceptedNotice = await first.wait('friend.notice');
+    assert.match(acceptedNotice.message, /AmigoB aceptó/);
+    assert.equal(acceptedNotice.noticeCode, 'server.notice.friend.acceptedBy');
+    assert.deepEqual(acceptedNotice.noticeParams, { username: 'AmigoB' });
+    assert.deepEqual((await second.wait('friend.list', m => m.friends.length)).friends, [{ id: a.user.id, username: 'AmigoA', photo: null, clan: 'Sin clan', hasClan: false, online: true }]);
     await first.wait('friend.list', m => m.friends.length === 1 && !m.outgoing.length);
 
     first.send({ type: 'dm.send', id: b.user.id, text: '  hola   amigo ' });

@@ -33,7 +33,26 @@ export interface DecoracionPrueba {
 
 const monedas: TipoMoneda[] = ['especial', 'oro', 'plata', 'bronce'];
 const estados = new Map<PerfilPrueba, EstadoPrueba>();
-export class DecoracionError extends Error {}
+export const DECORATION_ERRORS = {
+  'server.error.decoration.profileInvalid': 'El perfil de prueba no es válido.',
+  'server.error.decoration.pieceInvalid': 'La pieza de prueba no es válida.',
+  'server.error.decoration.priceInvalid': 'El precio de la pieza no es válido.',
+  'server.error.decoration.priceMissing': 'La pieza no tiene un precio de prueba.',
+  'server.error.decoration.balanceInvalid': 'El saldo de oro no es válido.',
+  'server.error.decoration.notOwned': 'La pieza no pertenece a la biblioteca de prueba.',
+  'server.error.decoration.positionInvalid': 'La posición del adorno no es válida.',
+  'server.error.decoration.locked': 'Desfija el adorno antes de moverlo o cambiar su tamaño.',
+  'server.error.decoration.objectMissing': 'No se encontró el adorno en el perfil.',
+  'server.error.clan.action.objectInvalid': 'Adorno inválido',
+  'server.error.clan.action.objectMissing': 'No se encontró el adorno en el clan.',
+  'server.error.clan.action.noChanges': 'El adorno no tiene cambios.',
+  'server.error.clan.actionInvalid': 'Acción de clan inválida',
+} as const;
+export class DecoracionError extends Error {
+  constructor(readonly errorCode: keyof typeof DECORATION_ERRORS) {
+    super(DECORATION_ERRORS[errorCode]);
+  }
+}
 export function crearEstadoComprasPrueba(): EstadoPrueba {
   return {
     saldos: { bronce: 1000000, plata: 1000000, oro: 1000000, especial: 1000000 },
@@ -76,7 +95,7 @@ export function estadoComprasPruebaValido(value: unknown, catalogo: readonly Pie
 function estadoPerfil(perfilId: PerfilPrueba): EstadoPrueba {
   if (typeof perfilId === 'object' && perfilId !== null) return perfilId;
   if (!((typeof perfilId === 'number' && Number.isSafeInteger(perfilId) && perfilId > 0) ||
-      (typeof perfilId === 'string' && perfilId.length > 0))) throw new DecoracionError('El perfil de prueba no es válido.');
+      (typeof perfilId === 'string' && perfilId.length > 0))) throw new DecoracionError('server.error.decoration.profileInvalid');
   let estado = estados.get(perfilId);
   if (!estado) {
     estado = crearEstadoComprasPrueba();
@@ -87,9 +106,9 @@ function estadoPerfil(perfilId: PerfilPrueba): EstadoPrueba {
 
 export function obtenerPrecioPrueba(piezaId: string, catalogo: readonly PiezaDecoracion[] = piezas): PrecioPrueba {
   const pieza = catalogo.find(pieza => pieza.imagen === piezaId);
-  if (!pieza) throw new DecoracionError('La pieza de prueba no es válida.');
+  if (!pieza) throw new DecoracionError('server.error.decoration.pieceInvalid');
   if (pieza.precioOro !== undefined) {
-    if (!Number.isSafeInteger(pieza.precioOro) || pieza.precioOro <= 0) throw new DecoracionError('El precio de la pieza no es válido.');
+    if (!Number.isSafeInteger(pieza.precioOro) || pieza.precioOro <= 0) throw new DecoracionError('server.error.decoration.priceInvalid');
     return { moneda: 'oro', cantidad: pieza.precioOro };
   }
   let hash = 2166136261;
@@ -106,9 +125,9 @@ export function obtenerEstadoComprasPrueba(perfilId: PerfilPrueba): { saldos: Sa
 export function comprarPiezaPrueba(perfilId: PerfilPrueba, piezaId: string, cartera: { gold: number }, catalogo: readonly PiezaDecoracion[] = piezas): 'comprada' | 'saldo-insuficiente' {
   const estado = estadoPerfil(perfilId);
   const pieza = catalogo.find(item => item.imagen === piezaId);
-  if (!pieza) throw new DecoracionError('La pieza no tiene un precio de prueba.');
+  if (!pieza) throw new DecoracionError('server.error.decoration.priceMissing');
   const precio = obtenerPrecioPrueba(piezaId, catalogo);
-  if (!Number.isSafeInteger(cartera.gold) || cartera.gold < 0) throw new DecoracionError('El saldo de oro no es válido.');
+  if (!Number.isSafeInteger(cartera.gold) || cartera.gold < 0) throw new DecoracionError('server.error.decoration.balanceInvalid');
   if (cartera.gold < precio.cantidad) return 'saldo-insuficiente';
   cartera.gold -= precio.cantidad;
   estado.piezas.push(piezaId);
@@ -125,7 +144,7 @@ export function usarPiezaPrueba(perfilId: PerfilPrueba, piezaId: string, unidad:
   const pieza = catalogo.find(item => item.imagen === piezaId);
   const cantidad = estado.piezas.filter(id => id === piezaId).length;
   if (!pieza || !Number.isSafeInteger(unidad) || unidad < 1 || unidad > cantidad) {
-    throw new DecoracionError('La pieza no pertenece a la biblioteca de prueba.');
+    throw new DecoracionError('server.error.decoration.notOwned');
   }
   if (pieza.categoria === 'Paisajes') estado.decoracion.paisaje = piezaId;
   else if (pieza.categoria === 'Aros') estado.decoracion.aro = piezaId;
@@ -142,10 +161,10 @@ export function actualizarObjetoPrueba(perfilId: PerfilPrueba, actualizado: Obje
       !Number.isFinite(actualizado.y) || actualizado.y < 0 || actualizado.y > 1 ||
       !Number.isFinite(actualizado.ancho) || actualizado.ancho < 0.08 || actualizado.ancho > 0.8 ||
       typeof actualizado.bloqueado !== 'boolean') {
-    throw new DecoracionError('La posición del adorno no es válida.');
+    throw new DecoracionError('server.error.decoration.positionInvalid');
   }
   if (objeto.bloqueado && (objeto.x !== actualizado.x || objeto.y !== actualizado.y || objeto.ancho !== actualizado.ancho)) {
-    throw new DecoracionError('Desfija el adorno antes de moverlo o cambiar su tamaño.');
+    throw new DecoracionError('server.error.decoration.locked');
   }
   objeto.x = actualizado.x; objeto.y = actualizado.y;
   objeto.ancho = actualizado.ancho; objeto.bloqueado = actualizado.bloqueado;
@@ -154,6 +173,6 @@ export function actualizarObjetoPrueba(perfilId: PerfilPrueba, actualizado: Obje
 export function quitarObjetoPrueba(perfilId: PerfilPrueba, piezaId: string, unidad: number): void {
   const objetos = estadoPerfil(perfilId).decoracion.objetos;
   const indice = objetos.findIndex(objeto => objeto.piezaId === piezaId && objeto.unidad === unidad);
-  if (indice < 0) throw new DecoracionError('No se encontró el adorno en el perfil.');
+  if (indice < 0) throw new DecoracionError('server.error.decoration.objectMissing');
   objetos.splice(indice, 1);
 }

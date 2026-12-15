@@ -54,9 +54,9 @@ export class Games {
       this.spectators.viewers.delete(user.id);
       this.removeCombat(user);
       const rematch = this.findRematch(user.id);
-      if (rematch) this.cancelRematch(rematch, 'Un jugador cambió de conexión');
+      if (rematch) this.cancelRematch(rematch, 'Un jugador cambió de conexión', 'server.notice.game.connectionChanged');
     }
-    if (previous && !this.findMatch(user.id)) this.leaveTeamLobby(user, 'Un jugador cambió de conexión');
+    if (previous && !this.findMatch(user.id)) this.leaveTeamLobby(user, 'Un jugador cambió de conexión', 'server.notice.game.connectionChanged');
     this.connections.set(user.id, { user, socket, token, available: false, mode: null });
     if (previous) previous.socket.close(4001, 'Sesión reemplazada');
     const match = this.findMatch(user.id);
@@ -84,12 +84,12 @@ export class Games {
     this.social.presence(user);
     this.removeCombat(user);
     const rematch = this.findRematch(user.id);
-    if (rematch) this.cancelRematch(rematch, 'Un jugador se desconectó');
+    if (rematch) this.cancelRematch(rematch, 'Un jugador se desconectó', 'server.notice.game.playerDisconnected');
     for (const challenge of this.challenges.values()) {
-      if (challenge.players.some(p => p.id === user.id)) this.cancelChallenge(challenge, 'Jugador desconectado');
+      if (challenge.players.some(p => p.id === user.id)) this.cancelChallenge(challenge, 'Jugador desconectado', 'server.notice.game.challengeDisconnected');
     }
     const match = this.findMatch(user.id);
-    if (!match) this.leaveTeamLobby(user, 'Un jugador se desconectó');
+    if (!match) this.leaveTeamLobby(user, 'Un jugador se desconectó', 'server.notice.game.playerDisconnected');
     if (match && !match.finished) {
       match.slides.delete(user.id);
       match.disconnected.set(user.id, performance.now() + this.graceMs);
@@ -115,18 +115,18 @@ export class Games {
     for (const player of match.players) this.to(player, encoded);
   }
 
-  cancelChallenge(challenge, reason) {
+  cancelChallenge(challenge, reason, noticeCode) {
     this.challenges.delete(challenge.id);
-    for (const player of challenge.players) this.to(player, { type: 'challenge.closed', id: challenge.id, reason });
+    for (const player of challenge.players) this.to(player, { type: 'challenge.closed', id: challenge.id, reason, noticeCode });
   }
 
   handle(user, message) {
-    if (!message || typeof message !== 'object' || Array.isArray(message)) return this.error(user, 'Mensaje inválido');
+    if (!message || typeof message !== 'object' || Array.isArray(message)) return this.error(user, 'Mensaje inválido', 'server.error.game.messageInvalid');
     if (this.spectators.handle(user, message)) return;
     if (this.clanFights.handle(user, message)) return;
     if (this.spectators.viewers.has(user.id) &&
         ['lobby.enter', 'team.lobby.enter', 'combat.join', 'rematch.send'].includes(message.type)) {
-      return this.error(user, 'Sal del modo espectador antes de jugar.');
+      return this.error(user, 'Sal del modo espectador antes de jugar.', 'server.error.game.exitSpectator');
     }
     if (typeof message.type === 'string' && this.social.handle(user, message)) return;
     switch (message.type) {
@@ -134,9 +134,9 @@ export class Games {
         if (this.findMatch(user.id)) return;
         this.removeCombat(user);
         this.leaveRematch(user);
-        this.leaveTeamLobby(user, 'Un jugador salió de 2 vs 2');
+        this.leaveTeamLobby(user, 'Un jugador salió de 2 vs 2', 'server.notice.game.playerLeftTeam');
         for (const challenge of this.challenges.values()) {
-          if (challenge.players.some(p => p.id === user.id)) this.cancelChallenge(challenge, 'Reto cancelado');
+          if (challenge.players.some(p => p.id === user.id)) this.cancelChallenge(challenge, 'Reto cancelado', 'server.notice.game.challengeCancelled');
         }
         const connection = this.connections.get(user.id);
         connection.available = false; connection.mode = null;
@@ -145,7 +145,7 @@ export class Games {
       case 'lobby.enter':
         this.removeCombat(user);
         this.leaveRematch(user);
-        this.leaveTeamLobby(user, 'Un jugador salió de 2 vs 2');
+        this.leaveTeamLobby(user, 'Un jugador salió de 2 vs 2', 'server.notice.game.playerLeftTeam');
         this.connections.get(user.id).available = true;
         this.connections.get(user.id).mode = 'solo';
         return this.listPlayers(user);
@@ -167,14 +167,14 @@ export class Games {
       case 'combat.join': return this.joinCombat(user, message);
       case 'combat.leave': return this.leaveCombat(user);
       case 'battle.action': return this.action(user, message);
-      default: return this.error(user, 'Tipo de mensaje desconocido');
+      default: return this.error(user, 'Tipo de mensaje desconocido', 'server.error.game.messageUnknown');
     }
   }
 
-  error(user, message) { this.to(user, { type: 'error', message }); }
+  error(user, message, errorCode) { this.to(user, { type: 'error', message, errorCode }); }
 
   playerIdentity(user) {
-    return { username: user.username, photo: this.db.accountPhoto(user.id), clan: this.social.clanName(user.id) };
+    return { username: user.username, photo: this.db.accountPhoto(user.id), ...this.social.clanIdentity(user.id) };
   }
 
   listPlayers(user) {
@@ -199,9 +199,9 @@ export class Games {
   enterTeamLobby(user, message) {
     const selection = this.battleSelection(user, message.heroes, message.field);
     if (!validTeam(selection.heroes) || !Number.isInteger(selection.field) || selection.field < 0 || selection.field >= FIELDS.length) {
-      return this.error(user, 'Equipo de héroes o campo inválido');
+      return this.error(user, 'Equipo de héroes o campo inválido', 'server.error.game.selectionInvalid');
     }
-    if (this.findMatch(user.id) || this.findChallenge(user.id)) return this.error(user, 'Ya estás en un duelo o reto');
+    if (this.findMatch(user.id) || this.findChallenge(user.id)) return this.error(user, 'Ya estás en un duelo o reto', 'server.error.game.alreadyBusy');
     this.removeCombat(user);
     this.leaveRematch(user);
     const connection = this.connections.get(user.id);
@@ -232,27 +232,27 @@ export class Games {
     }
   }
 
-  cancelTeamInvite(invite, reason) {
+  cancelTeamInvite(invite, reason, noticeCode) {
     this.teamInvitations.delete(invite.id);
-    for (const player of invite.players) this.to(player, { type: 'team.invite.closed', id: invite.id, reason });
+    for (const player of invite.players) this.to(player, { type: 'team.invite.closed', id: invite.id, reason, noticeCode });
   }
 
-  cancelTeamChallenge(challenge, reason) {
+  cancelTeamChallenge(challenge, reason, noticeCode) {
     this.teamChallenges.delete(challenge.id);
     for (const team of challenge.teams) for (const player of team.members) {
-      this.to(player, { type: 'team.challenge.closed', id: challenge.id, reason });
+      this.to(player, { type: 'team.challenge.closed', id: challenge.id, reason, noticeCode });
     }
   }
 
-  leaveTeamLobby(user, reason) {
+  leaveTeamLobby(user, reason, noticeCode) {
     const invite = this.findTeamInvite(user.id);
-    if (invite) this.cancelTeamInvite(invite, reason);
+    if (invite) this.cancelTeamInvite(invite, reason, noticeCode);
     const challenge = this.findTeamChallenge(user.id);
-    if (challenge) this.cancelTeamChallenge(challenge, reason);
+    if (challenge) this.cancelTeamChallenge(challenge, reason, noticeCode);
     const team = this.findTeam(user.id);
     if (team) {
       this.teams.delete(team.id);
-      for (const member of team.members) this.to(member, { type: 'team.disbanded', reason });
+      for (const member of team.members) this.to(member, { type: 'team.disbanded', reason, noticeCode });
     }
     const connection = this.connections.get(user.id);
     if (connection?.mode === 'team') { connection.mode = null; connection.available = false; }
@@ -265,7 +265,7 @@ export class Games {
       ? [...this.connections.values()].find(c => c.user.username.toLowerCase() === message.username.toLowerCase()) : null;
     if (!sender || sender.mode !== 'team' || !sender.available || !target || target.mode !== 'team' ||
         !target.available || target.user.id === user.id || this.busy(user.id) || this.busy(target.user.id)) {
-      return this.error(user, 'El jugador no está disponible para formar equipo');
+      return this.error(user, 'El jugador no está disponible para formar equipo', 'server.error.game.teamPlayerUnavailable');
     }
     const invite = { id: randomUUID(), players: [user, target.user], expires: performance.now() + this.challengeMs };
     this.teamInvitations.set(invite.id, invite);
@@ -276,12 +276,12 @@ export class Games {
 
   acceptTeamInvite(user, message) {
     const invite = this.teamInvitations.get(message.id);
-    if (!invite || invite.players[1].id !== user.id) return this.error(user, 'Invitación no disponible');
+    if (!invite || invite.players[1].id !== user.id) return this.error(user, 'Invitación no disponible', 'server.error.game.inviteUnavailable');
     if (performance.now() >= invite.expires) {
-      this.cancelTeamInvite(invite, 'Invitación vencida'); this.broadcastTeamLobby(); return;
+      this.cancelTeamInvite(invite, 'Invitación vencida', 'server.notice.game.inviteExpired'); this.broadcastTeamLobby(); return;
     }
     if (invite.players.some(player => !this.connections.get(player.id)?.available || this.findTeam(player.id))) {
-      this.cancelTeamInvite(invite, 'Jugador no disponible'); this.broadcastTeamLobby(); return;
+      this.cancelTeamInvite(invite, 'Jugador no disponible', 'server.notice.game.playerUnavailable'); this.broadcastTeamLobby(); return;
     }
     this.teamInvitations.delete(invite.id);
     const team = { id: randomUUID(), members: invite.players };
@@ -292,8 +292,10 @@ export class Games {
 
   declineTeamInvite(user, message) {
     const invite = this.teamInvitations.get(message.id);
-    if (!invite || !invite.players.some(player => player.id === user.id)) return this.error(user, 'Invitación no disponible');
-    this.cancelTeamInvite(invite, invite.players[1].id === user.id ? 'Invitación rechazada' : 'Invitación cancelada');
+    if (!invite || !invite.players.some(player => player.id === user.id)) return this.error(user, 'Invitación no disponible', 'server.error.game.inviteUnavailable');
+    const declined = invite.players[1].id === user.id;
+    this.cancelTeamInvite(invite, declined ? 'Invitación rechazada' : 'Invitación cancelada',
+      declined ? 'server.notice.game.inviteDeclined' : 'server.notice.game.inviteCancelled');
     this.broadcastTeamLobby();
   }
 
@@ -302,7 +304,7 @@ export class Games {
     if (!own || own.members[0].id !== user.id || !target || own.id === target.id ||
         this.findTeamChallenge(user.id) || this.findTeamChallenge(target.members[0].id) ||
         [...own.members, ...target.members].some(player => !this.connections.get(player.id)?.available || this.findMatch(player.id))) {
-      return this.error(user, 'El equipo no está disponible para un reto');
+      return this.error(user, 'El equipo no está disponible para un reto', 'server.error.game.teamChallengeUnavailable');
     }
     const challenge = { id: randomUUID(), teams: [own, target], expires: performance.now() + this.challengeMs };
     this.teamChallenges.set(challenge.id, challenge);
@@ -317,12 +319,12 @@ export class Games {
 
   acceptTeamChallenge(user, message) {
     const challenge = this.teamChallenges.get(message.id);
-    if (!challenge || challenge.teams[1].members[0].id !== user.id) return this.error(user, 'Reto de equipos no disponible');
+    if (!challenge || challenge.teams[1].members[0].id !== user.id) return this.error(user, 'Reto de equipos no disponible', 'server.error.game.teamChallengeMissing');
     if (performance.now() >= challenge.expires) {
-      this.cancelTeamChallenge(challenge, 'Reto vencido'); this.broadcastTeamLobby(); return;
+      this.cancelTeamChallenge(challenge, 'Reto vencido', 'server.notice.game.challengeExpired'); this.broadcastTeamLobby(); return;
     }
     if (challenge.teams.some(team => team.members.some(player => !this.connections.get(player.id)?.available))) {
-      this.cancelTeamChallenge(challenge, 'Jugador no disponible'); this.broadcastTeamLobby(); return;
+      this.cancelTeamChallenge(challenge, 'Jugador no disponible', 'server.notice.game.playerUnavailable'); this.broadcastTeamLobby(); return;
     }
     this.teamChallenges.delete(challenge.id);
     const [a, b] = challenge.teams.map(team => randomInt(2) ? [...team.members].reverse() : [...team.members]);
@@ -348,8 +350,10 @@ export class Games {
 
   declineTeamChallenge(user, message) {
     const challenge = this.teamChallenges.get(message.id);
-    if (!challenge || !challenge.teams.some(team => team.members[0].id === user.id)) return this.error(user, 'Reto de equipos no disponible');
-    this.cancelTeamChallenge(challenge, challenge.teams[1].members[0].id === user.id ? 'Reto rechazado' : 'Reto cancelado');
+    if (!challenge || !challenge.teams.some(team => team.members[0].id === user.id)) return this.error(user, 'Reto de equipos no disponible', 'server.error.game.teamChallengeMissing');
+    const declined = challenge.teams[1].members[0].id === user.id;
+    this.cancelTeamChallenge(challenge, declined ? 'Reto rechazado' : 'Reto cancelado',
+      declined ? 'server.notice.game.challengeDeclined' : 'server.notice.game.challengeCancelled');
     this.broadcastTeamLobby();
   }
 
@@ -357,13 +361,13 @@ export class Games {
     const selection = this.battleSelection(user, message.team, message.field);
     if (typeof message.username !== 'string' || !validTeam(selection.heroes) ||
         !Number.isInteger(selection.field) || selection.field < 0 || selection.field >= FIELDS.length) {
-      return this.error(user, 'Reto inválido: comprueba usuario, equipo y campo');
+      return this.error(user, 'Reto inválido: comprueba usuario, equipo y campo', 'server.error.game.challengeInvalid');
     }
     const target = [...this.connections.values()].find(c => c.user.username.toLowerCase() === message.username.toLowerCase())?.user;
     if (!target || target.id === user.id || !this.connections.get(target.id)?.available ||
         !this.connections.get(user.id)?.available || this.connections.get(target.id)?.mode !== 'solo' ||
-        this.connections.get(user.id)?.mode !== 'solo') return this.error(user, 'El jugador no está conectado o no está disponible');
-    if (this.busy(user.id) || this.busy(target.id)) return this.error(user, 'Uno de los jugadores ya está ocupado');
+        this.connections.get(user.id)?.mode !== 'solo') return this.error(user, 'El jugador no está conectado o no está disponible', 'server.error.game.playerUnavailable');
+    if (this.busy(user.id) || this.busy(target.id)) return this.error(user, 'Uno de los jugadores ya está ocupado', 'server.error.game.playersBusy');
     const challenge = {
       id: randomUUID(), players: [user, target], team: selection.heroes.map(h => ({ id: h.id, lvl: h.lvl, sk: [...h.sk] })),
       field: selection.field, level: selection.level, expires: performance.now() + this.challengeMs
@@ -375,10 +379,10 @@ export class Games {
 
   accept(user, message) {
     const challenge = this.challenges.get(message.id);
-    if (!challenge || challenge.players[1].id !== user.id) return this.error(user, 'Reto no disponible');
-    if (performance.now() >= challenge.expires) return this.cancelChallenge(challenge, 'Reto vencido');
+    if (!challenge || challenge.players[1].id !== user.id) return this.error(user, 'Reto no disponible', 'server.error.game.challengeMissing');
+    if (performance.now() >= challenge.expires) return this.cancelChallenge(challenge, 'Reto vencido', 'server.notice.game.challengeExpired');
     const selection = this.battleSelection(user, message.team, challenge.field);
-    if (!validTeam(selection.heroes)) return this.error(user, 'Equipo inválido');
+    if (!validTeam(selection.heroes)) return this.error(user, 'Equipo inválido', 'server.error.game.teamInvalid');
     this.challenges.delete(challenge.id);
     const config = (player, team, level) => ({
       name: player.username, level, clan: this.social.clanName(player.id),
@@ -400,8 +404,10 @@ export class Games {
 
   decline(user, message) {
     const challenge = this.challenges.get(message.id);
-    if (!challenge || !challenge.players.some(p => p.id === user.id)) return this.error(user, 'Reto no disponible');
-    this.cancelChallenge(challenge, challenge.players[1].id === user.id ? 'Reto rechazado' : 'Reto cancelado');
+    if (!challenge || !challenge.players.some(p => p.id === user.id)) return this.error(user, 'Reto no disponible', 'server.error.game.challengeMissing');
+    const declined = challenge.players[1].id === user.id;
+    this.cancelChallenge(challenge, declined ? 'Reto rechazado' : 'Reto cancelado',
+      declined ? 'server.notice.game.challengeDeclined' : 'server.notice.game.challengeCancelled');
   }
 
   updateCombatQueue(now = performance.now()) {
@@ -428,14 +434,14 @@ export class Games {
     if (this.combatDrawAt !== null && performance.now() >= this.combatDrawAt) this.drawCombat();
     const { heroes, field, level } = this.battleSelection(user, message.heroes, message.field);
     if (!validTeam(heroes) || !Number.isInteger(field) || field < 0 || field >= FIELDS.length) {
-      return this.error(user, 'Equipo de héroes o campo inválido');
+      return this.error(user, 'Equipo de héroes o campo inválido', 'server.error.game.selectionInvalid');
     }
     if (this.combatQueue.has(user.id)) {
       this.combatLastStatus = '';
       return this.updateCombatQueue();
     }
-    if (this.busy(user.id)) return this.error(user, 'Ya estás en un duelo o reto');
-    if (this.combatQueue.size >= 400) return this.error(user, 'La tanda de Combate está llena. Inténtalo de nuevo tras el sorteo');
+    if (this.busy(user.id)) return this.error(user, 'Ya estás en un duelo o reto', 'server.error.game.alreadyBusy');
+    if (this.combatQueue.size >= 400) return this.error(user, 'La tanda de Combate está llena. Inténtalo de nuevo tras el sorteo', 'server.error.game.queueFull');
     this.leaveRematch(user);
     const connection = this.connections.get(user.id);
     connection.mode = 'combat'; connection.available = false;
@@ -446,7 +452,7 @@ export class Games {
 
   leaveCombat(user) {
     if (this.combatDrawAt !== null && performance.now() >= this.combatDrawAt) this.drawCombat();
-    if (this.findMatch(user.id)) return this.error(user, 'El sorteo ya terminó y tu partida ha comenzado');
+    if (this.findMatch(user.id)) return this.error(user, 'El sorteo ya terminó y tu partida ha comenzado', 'server.error.game.drawFinished');
     this.removeCombat(user);
     this.to(user, { type: 'combat.left' });
   }
@@ -487,14 +493,14 @@ export class Games {
 
   leaveRematch(user) {
     const rematch = this.findRematch(user.id);
-    if (rematch) this.cancelRematch(rematch, 'Un jugador salió de la partida');
+    if (rematch) this.cancelRematch(rematch, 'Un jugador salió de la partida', 'server.notice.game.playerLeftMatch');
     const connection = this.connections.get(user.id);
     if (connection) connection.lastMatch = null;
   }
 
-  cancelRematch(rematch, reason) {
+  cancelRematch(rematch, reason, noticeCode, noticeParams) {
     this.rematches.delete(rematch.id);
-    for (const player of rematch.match.players) this.to(player, { type: 'rematch.closed', id: rematch.id, reason });
+    for (const player of rematch.match.players) this.to(player, { type: 'rematch.closed', id: rematch.id, reason, noticeCode, noticeParams });
   }
 
   sendRematch(user, message) {
@@ -503,7 +509,7 @@ export class Games {
         previous.players.some(player => {
           const connection = this.connections.get(player.id);
           return !connection || connection.lastMatch !== previous.id || this.busy(player.id);
-        })) return this.error(user, 'La revancha no está disponible: algún jugador salió o está desconectado');
+        })) return this.error(user, 'La revancha no está disponible: algún jugador salió o está desconectado', 'server.error.game.rematchUnavailable');
     const rematch = { id: randomUUID(), match: previous, accepted: new Set([user.id]), expires: performance.now() + this.challengeMs };
     this.rematches.set(rematch.id, rematch);
     for (const player of previous.players) this.to(player, {
@@ -513,8 +519,8 @@ export class Games {
 
   acceptRematch(user, message) {
     const rematch = this.rematches.get(message.id);
-    if (!rematch || !rematch.match.players.some(player => player.id === user.id)) return this.error(user, 'Revancha no disponible');
-    if (performance.now() >= rematch.expires) return this.cancelRematch(rematch, 'La solicitud de revancha venció');
+    if (!rematch || !rematch.match.players.some(player => player.id === user.id)) return this.error(user, 'Revancha no disponible', 'server.error.game.rematchMissing');
+    if (performance.now() >= rematch.expires) return this.cancelRematch(rematch, 'La solicitud de revancha venció', 'server.notice.game.rematchExpired');
     rematch.accepted.add(user.id);
     for (const player of rematch.match.players) this.to(player, {
       type: 'rematch.progress', id: rematch.id, accepted: rematch.accepted.size, total: rematch.match.players.length
@@ -543,35 +549,35 @@ export class Games {
 
   declineRematch(user, message) {
     const rematch = this.rematches.get(message.id);
-    if (!rematch || !rematch.match.players.some(player => player.id === user.id)) return this.error(user, 'Revancha no disponible');
-    this.cancelRematch(rematch, `${user.username} rechazó o canceló la revancha`);
+    if (!rematch || !rematch.match.players.some(player => player.id === user.id)) return this.error(user, 'Revancha no disponible', 'server.error.game.rematchMissing');
+    this.cancelRematch(rematch, `${user.username} rechazó o canceló la revancha`, 'server.notice.game.rematchDeclined', { username: user.username });
   }
 
   action(user, message) {
     const match = this.findMatch(user.id);
     if (!match || match.id !== message.id || match.finished || match.countdown > 0 ||
-        match.disconnected.size || match.battle.state !== 'play') return this.error(user, 'No puedes actuar ahora');
+        match.disconnected.size || match.battle.state !== 'play') return this.error(user, 'No puedes actuar ahora', 'server.error.game.cannotAct');
     const battle = match.battle;
     const side = battle.sides[match.players.findIndex(p => p.id === user.id)];
     if (match.mode === 'clan') {
       const fight = this.db.clanFight(match.id);
       if (!fight || !this.db.clanMembers(match.clanId).some(member =>
         member.id === user.id && member.guard === (side.id % 2 === 0 ? fight.from : fight.to))) {
-        return this.error(user, 'Ya no perteneces a la guardia participante.');
+        return this.error(user, 'Ya no perteneces a la guardia participante.', 'server.error.game.guardLeft');
       }
     }
     const action = message.action;
-    if (!action || typeof action !== 'object' || Array.isArray(action)) return this.error(user, 'Acción inválida');
+    if (!action || typeof action !== 'object' || Array.isArray(action)) return this.error(user, 'Acción inválida', 'server.error.game.actionInvalid');
     if (action.seq !== undefined) {
       if ((action.type !== 'swap' && action.type !== 'slide') || !Number.isSafeInteger(action.seq) ||
-          action.seq <= (side.inputAck ?? 0)) return this.error(user, 'Secuencia de movimiento inválida');
+          action.seq <= (side.inputAck ?? 0)) return this.error(user, 'Secuencia de movimiento inválida', 'server.error.game.sequenceInvalid');
       side.inputAck = action.seq;
     }
     if (action.type === 'swap' && Number.isInteger(action.x) && action.x >= 0 && action.x < W &&
         Number.isInteger(action.y) && action.y >= 0 && action.y < H &&
         Number.isInteger(action.dx) && Number.isInteger(action.dy) &&
         Math.abs(action.dx) + Math.abs(action.dy) === 1) {
-      if (!side.board.swap(action.x, action.y, action.dx, action.dy)) this.error(user, 'Movimiento no permitido');
+      if (!side.board.swap(action.x, action.y, action.dx, action.dy)) this.error(user, 'Movimiento no permitido', 'server.error.game.moveDenied');
     } else if (action.type === 'slide' && Number.isInteger(action.x) && action.x >= 0 && action.x < W &&
         Number.isInteger(action.y) && action.y >= 0 && action.y < H &&
         Number.isInteger(action.targetX) && action.targetX >= 0 && action.targetX < W &&
@@ -596,22 +602,22 @@ export class Games {
           !(['agua', 'luz', 'oscuridad'].includes(action.target.element) ||
             (Number.isInteger(action.target.x) && action.target.x >= 0 && action.target.x < W &&
              Number.isInteger(action.target.y) && action.target.y >= 0 && action.target.y < H)))) {
-        return this.error(user, 'Objetivo de poder inválido');
+        return this.error(user, 'Objetivo de poder inválido', 'server.error.game.targetInvalid');
       }
-      if (!battle.cast(side, action.slot, action.target)) this.error(user, 'No se pudo lanzar el poder');
+      if (!battle.cast(side, action.slot, action.target)) this.error(user, 'No se pudo lanzar el poder', 'server.error.game.castFailed');
     } else if (action.type === 'raiseRow') {
-      if (!battle.raiseRow(side)) this.error(user, 'No puedes subir: tablero al tope o subida bloqueada');
+      if (!battle.raiseRow(side)) this.error(user, 'No puedes subir: tablero al tope o subida bloqueada', 'server.error.game.raiseBlocked');
       else match.slides.delete(user.id);
     } else if (action.type === 'targetGreen' && match.battle.sides.length > 2) {
-      if (!battle.selectAlternate(side)) this.error(user, 'No puedes seleccionar ese rival ahora');
+      if (!battle.selectAlternate(side)) this.error(user, 'No puedes seleccionar ese rival ahora', 'server.error.game.rivalUnavailable');
     } else if (action.type === 'assistAlly' && match.battle.sides.length > 2) {
-      if (!battle.helpAlly(side)) this.error(user, 'La ayuda al compañero está en recarga');
+      if (!battle.helpAlly(side)) this.error(user, 'La ayuda al compañero está en recarga', 'server.error.game.assistCooldown');
     } else if (action.type === 'message' && Number.isInteger(action.icon) && action.icon >= 0 && action.icon <= 4) {
       match.events.push({ t: 'message', side: side.id, icon: action.icon });
     } else if (action.type === 'forfeit') {
       match.reason = 'forfeit';
       battle.finish(side.id % 2 === 0 ? 'lose' : 'win');
-    } else this.error(user, 'Acción inválida');
+    } else this.error(user, 'Acción inválida', 'server.error.game.actionInvalid');
   }
 
   sendState(match, includeIdentity = true) {
@@ -627,7 +633,7 @@ export class Games {
       const clan = includeIdentity ? this.db.clanOf(user.id) : null;
       return {
         username: side.cfg.name, active: side.active, staff: side.staff, cooldowns: side.cooldowns, lastPowers: side.lastPowers, lastAttacks: side.lastAttacks,
-        ...(includeIdentity ? { clan: clan?.name ?? 'Sin clan', photo: this.db.accountPhoto(user.id) } : {}),
+        ...(includeIdentity ? { clan: clan?.name ?? 'Sin clan', hasClan: !!clan, photo: this.db.accountPhoto(user.id) } : {}),
         input: { ack: side.inputAck ?? 0, drag: drag ? { id: drag.id, x: drag.x, y: drag.y,
           stopped: drag.stopped || side.board.at(drag.x, drag.y) !== drag.cell } : null },
         pendingPowers: side.pendingPowers.map(({ at, power }) => ({ at, power })),
@@ -660,17 +666,17 @@ export class Games {
       if (new Date(connection.user.expires_at).getTime() <= Date.now()) connection.socket.close(4003, 'Sesión vencida');
     }
     for (const challenge of this.challenges.values()) {
-      if (now >= challenge.expires) this.cancelChallenge(challenge, 'Reto vencido');
+      if (now >= challenge.expires) this.cancelChallenge(challenge, 'Reto vencido', 'server.notice.game.challengeExpired');
     }
     let teamChanged = false;
     for (const invite of this.teamInvitations.values()) {
-      if (now >= invite.expires) { this.cancelTeamInvite(invite, 'Invitación vencida'); teamChanged = true; }
+      if (now >= invite.expires) { this.cancelTeamInvite(invite, 'Invitación vencida', 'server.notice.game.inviteExpired'); teamChanged = true; }
     }
     for (const challenge of this.teamChallenges.values()) {
-      if (now >= challenge.expires) { this.cancelTeamChallenge(challenge, 'Reto vencido'); teamChanged = true; }
+      if (now >= challenge.expires) { this.cancelTeamChallenge(challenge, 'Reto vencido', 'server.notice.game.challengeExpired'); teamChanged = true; }
     }
     for (const rematch of this.rematches.values()) {
-      if (now >= rematch.expires) this.cancelRematch(rematch, 'La solicitud de revancha venció');
+      if (now >= rematch.expires) this.cancelRematch(rematch, 'La solicitud de revancha venció', 'server.notice.game.rematchExpired');
     }
     for (const [id, match] of this.recentMatches) if (now >= match.expires) this.recentMatches.delete(id);
     if (teamChanged) this.broadcastTeamLobby();
@@ -756,7 +762,7 @@ export class Games {
       this.matches.delete(match.id);
     } catch (error) {
       console.error('No se pudo guardar el resultado del duelo:', error);
-      this.broadcast(match, { type: 'error', message: 'No se pudo guardar el resultado; reintentando' });
+      this.broadcast(match, { type: 'error', message: 'No se pudo guardar el resultado; reintentando', errorCode: 'server.error.game.saveRetry' });
       match.nextRetry = now + 5000;
     } finally { match.saving = false; }
   }

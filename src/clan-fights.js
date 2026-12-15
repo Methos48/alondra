@@ -3,10 +3,21 @@ import { Battle, makeHeroState, TEAM_BATTLE_TIME } from '../build/battle.js';
 import { FIELDS, HERO_BY_ID } from '../build/data.js';
 import { validClanGuard } from '../build/clan-decoration.js';
 
+const fightNoticeCodes = new Map([
+  ['normal', 'server.notice.fight.normal'],
+  ['ausencias', 'server.notice.fight.absent'],
+  ['reinicio del servidor', 'server.notice.fight.restart'],
+  ['cambio de guardia', 'server.notice.fight.guardChanged'],
+  ['clan disuelto', 'server.notice.fight.clanDissolved'],
+  ['forfeit', 'server.notice.fight.forfeit'],
+  ['disconnect', 'server.notice.fight.disconnect'],
+  ['both_disconnected', 'server.notice.fight.bothDisconnected'],
+]);
+
 export class ClanFights {
   constructor(games) { this.games = games; this.lastTick = 0; }
   get db() { return this.games.db; }
-  error(user, message) { this.games.to(user, { type: 'clan.fight.error', message }); }
+  error(user, message, errorCode, errorParams) { this.games.to(user, { type: 'clan.fight.error', message, errorCode, errorParams }); }
 
   context(user) {
     const clan = this.db.clanOf(user.id);
@@ -37,21 +48,21 @@ export class ClanFights {
   handle(user, message) {
     if (typeof message.type !== 'string' || !message.type.startsWith('clan.fight.')) return false;
     const context = this.context(user);
-    if (!context) { this.error(user, 'Debes pertenecer a un clan.'); return true; }
+    if (!context) { this.error(user, 'Debes pertenecer a un clan.', 'server.error.fight.noClan'); return true; }
     if (message.type === 'clan.fight.list') { this.list(user); return true; }
     if (message.type === 'clan.fight.create') {
       if (!validClanGuard(message.from) || !validClanGuard(message.to) || message.from === message.to ||
           ![5, 9].includes(message.size) || !this.leads(context, user, message.from)) {
-        this.error(user, 'Solo el encargado puede retar con su propia guardia.'); return true;
+        this.error(user, 'Solo el encargado puede retar con su propia guardia.', 'server.error.fight.notLeader'); return true;
       }
       const roster = this.roster(context, message.from, message.players, message.size);
       if (!roster || context.members.filter(member => member.guard === message.to).length < message.size) {
-        this.error(user, `Selecciona ${message.size} miembros distintos con dos personajes equipados; ambas guardias necesitan suficientes miembros.`);
+        this.error(user, `Selecciona ${message.size} miembros distintos con dos personajes equipados; ambas guardias necesitan suficientes miembros.`, 'server.error.fight.roster', { size: message.size });
         return true;
       }
       if (this.db.clanFights(context.clan.id).some(fight => fight.status === 'pending' &&
           [fight.from, fight.to].includes(message.from) && [fight.from, fight.to].includes(message.to))) {
-        this.error(user, 'Ya existe un reto pendiente entre estas guardias.'); return true;
+        this.error(user, 'Ya existe un reto pendiente entre estas guardias.', 'server.error.fight.pending'); return true;
       }
       this.db.saveClanFight({ id: randomUUID(), clanId: context.clan.id, from: message.from, to: message.to,
         size: message.size, status: 'pending', startsAt: null, rosters: [roster.map(member => member.id), []] });
@@ -60,17 +71,17 @@ export class ClanFights {
     }
     const fight = typeof message.id === 'string' ? this.db.clanFight(message.id) : null;
     if (!fight || fight.clanId !== context.clan.id || fight.status !== 'pending' || !this.leads(context, user, fight.to)) {
-      this.error(user, 'Solo el encargado de la guardia retada puede responder a este reto pendiente.'); return true;
+      this.error(user, 'Solo el encargado de la guardia retada puede responder a este reto pendiente.', 'server.error.fight.respond'); return true;
     }
     if (message.type === 'clan.fight.reject') {
       fight.status = 'rejected'; this.db.saveClanFight(fight); this.broadcast(fight.clanId); return true;
     }
     if (message.type !== 'clan.fight.accept' || ![5, 10, 30, 60].includes(message.minutes)) {
-      this.error(user, 'Selecciona un plazo de 5, 10, 30 minutos o 1 hora.'); return true;
+      this.error(user, 'Selecciona un plazo de 5, 10, 30 minutos o 1 hora.', 'server.error.fight.time'); return true;
     }
     const roster = this.roster(context, fight.to, message.players, fight.size);
     if (!roster || !fight.rosters[0].every(id => context.members.some(member => member.id === id && member.guard === fight.from))) {
-      this.error(user, 'Las guardias cambiaron o la selección no tiene suficientes miembros equipados.'); return true;
+      this.error(user, 'Las guardias cambiaron o la selección no tiene suficientes miembros equipados.', 'server.error.fight.changed'); return true;
     }
     fight.rosters[1] = roster.map(member => member.id);
     fight.startsAt = Date.now() + message.minutes * 60000;
@@ -78,7 +89,7 @@ export class ClanFights {
     if (this.db.clanFights(fight.clanId).some(other => other.id !== fight.id && other.startsAt !== null &&
         Math.abs(other.startsAt - fight.startsAt) < TEAM_BATTLE_TIME * 1000 + this.games.countdownMs &&
         other.rosters.flat().some(id => ids.has(id)))) {
-      this.error(user, 'Un participante ya tiene otro combate de guardias en ese horario.'); return true;
+      this.error(user, 'Un participante ya tiene otro combate de guardias en ese horario.', 'server.error.fight.overlap'); return true;
     }
     fight.status = 'scheduled';
     this.db.saveClanFight(fight); this.broadcast(fight.clanId);
@@ -95,10 +106,10 @@ export class ClanFights {
     this.games.to(user, { type: 'clan.fight.list', fights, now: Date.now() });
   }
 
-  broadcast(clanId, notice) {
+  broadcast(clanId, notice, noticeCode) {
     for (const member of this.db.clanMembers(clanId)) if (this.games.connections.has(member.id)) {
       this.list(member);
-      if (notice) this.games.to(member, { type: 'clan.fight.notice', message: notice });
+      if (notice) this.games.to(member, { type: 'clan.fight.notice', message: notice, noticeCode });
     }
   }
 
@@ -107,9 +118,9 @@ export class ClanFights {
     Object.assign(fight, { status: 'finished', result, reason });
     this.db.saveClanFight(fight);
     this.broadcast(fight.clanId, reason === 'normal' ? 'Terminó una partida amistosa de guardias.'
-      : `Terminó una partida amistosa de guardias: ${reason}.`);
+      : `Terminó una partida amistosa de guardias: ${reason}.`, fightNoticeCodes.get(reason));
     for (const [id, viewer] of this.games.spectators.viewers) if (viewer.clanFightId === fight.id && !viewer.matchId) {
-      this.games.spectators.error({ id }, 'La partida terminó antes de comenzar por ausencias o cambios en las guardias.');
+      this.games.spectators.error({ id }, 'La partida terminó antes de comenzar por ausencias o cambios en las guardias.', 'server.error.watch.guardCancelled');
       viewer.clanFightId = null;
     }
   }

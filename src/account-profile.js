@@ -47,12 +47,12 @@ export function newAccountProfile(username) {
   };
 }
 
-function invalid(message) {
-  throw Object.assign(new Error(message), { status: 400 });
+function invalid(message, errorCode) {
+  throw Object.assign(new Error(message), { status: 400, ...(errorCode ? { errorCode } : {}) });
 }
 
-function index(value, limit, label) {
-  if (!Number.isInteger(value) || value < 0 || value >= limit) invalid(`${label} inválido`);
+function index(value, limit, label, errorCode) {
+  if (!Number.isInteger(value) || value < 0 || value >= limit) invalid(`${label} inválido`, errorCode);
   return value;
 }
 
@@ -71,31 +71,31 @@ export function normalizeAccountHeroProgress(profile) {
 
 function spendCharacterCard(profile, id) {
   const count = profile.cartasPersonajes?.[id] ?? 0;
-  if (count < 1) invalid('No tienes cartas de este personaje');
+  if (count < 1) invalid('No tienes cartas de este personaje', 'server.error.account.cardsMissing');
   if (count === 1) delete profile.cartasPersonajes[id];
   else profile.cartasPersonajes[id] = count - 1;
 }
 
 export function applyAccountAction(profile, action, now = Date.now(), random = randomInt, developmentBalances = false) {
   if (!action || typeof action !== 'object' || Array.isArray(action) || typeof action.type !== 'string') {
-    invalid('Acción de cuenta inválida');
+    invalid('Acción de cuenta inválida', 'server.error.c970574330c67388');
   }
   switch (action.type) {
     case 'development_balance':
-      if (!developmentBalances) invalid('Los saldos de desarrollo están desactivados');
+      if (!developmentBalances) invalid('Los saldos de desarrollo están desactivados', 'server.error.account.developmentDisabled');
       profile.gold = 100000; profile.gems = 100000;
       break;
     case 'buy_chest':
       return comprarCofre(profile, action.tier, random);
     case 'activate_team': {
-      profile.activeTeam = index(action.team, 3, 'Equipo');
+      profile.activeTeam = index(action.team, 3, 'Equipo', 'server.error.account.teamIndex');
       profile.team = profile.teams[profile.activeTeam];
       break;
     }
     case 'equip_hero': {
-      const team = profile.teams[index(action.team, 3, 'Equipo')];
-      const slot = index(action.slot, 2, 'Puesto');
-      if (typeof action.hero !== 'string' || !Object.hasOwn(profile.owned, action.hero)) invalid('Personaje no disponible');
+      const team = profile.teams[index(action.team, 3, 'Equipo', 'server.error.account.teamIndex')];
+      const slot = index(action.slot, 2, 'Puesto', 'server.error.account.slotIndex');
+      if (typeof action.hero !== 'string' || !Object.hasOwn(profile.owned, action.hero)) invalid('Personaje no disponible', 'server.error.account.heroUnavailable');
       if (team[1 - slot] === action.hero) team.reverse();
       else team[slot] = action.hero;
       profile.team = profile.teams[profile.activeTeam];
@@ -106,23 +106,23 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
       profile.team = profile.teams[profile.activeTeam];
       break;
     case 'set_field':
-      profile.field = index(action.field, FIELDS.length, 'Arena');
+      profile.field = index(action.field, FIELDS.length, 'Arena', 'server.error.account.fieldIndex');
       break;
     case 'set_sound':
-      if (typeof action.value !== 'boolean') invalid('Sonido inválido');
+      if (typeof action.value !== 'boolean') invalid('Sonido inválido', 'server.error.account.soundInvalid');
       profile.sound = action.value;
       break;
     case 'set_difficulty':
-      if (![1, 2, 3].includes(action.value)) invalid('Dificultad inválida');
+      if (![1, 2, 3].includes(action.value)) invalid('Dificultad inválida', 'server.error.account.difficultyInvalid');
       profile.difficulty = action.value;
       break;
     case 'upgrade_skill': {
       const hero = typeof action.hero === 'string' && Object.hasOwn(profile.owned, action.hero) ? profile.owned[action.hero] : null;
-      const skill = index(action.skill, 3, 'Poder');
-      if (!hero) invalid('Personaje no disponible');
-      if (!HERO_BY_ID[action.hero]?.skills[skill].fx.length) invalid('Poder pendiente de implementar');
+      const skill = index(action.skill, 3, 'Poder', 'server.error.account.skillIndex');
+      if (!hero) invalid('Personaje no disponible', 'server.error.account.heroUnavailable');
+      if (!HERO_BY_ID[action.hero]?.skills[skill].fx.length) invalid('Poder pendiente de implementar', 'server.error.account.skillPending');
       const level = hero.sk[skill];
-      if (level >= MAX_SKILL_LEVEL || level >= hero.lvl) invalid('Poder no disponible para mejorar');
+      if (level >= MAX_SKILL_LEVEL || level >= hero.lvl) invalid('Poder no disponible para mejorar', 'server.error.account.skillUnavailable');
       spendCharacterCard(profile, action.hero);
       hero.skillCardProgress ??= [0, 0, 0];
       hero.skillCardProgress[skill]++;
@@ -134,8 +134,8 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
     }
     case 'upgrade_hero': {
       const hero = typeof action.hero === 'string' && Object.hasOwn(profile.owned, action.hero) ? profile.owned[action.hero] : null;
-      if (!hero) invalid('Personaje no disponible');
-      if (hero.lvl >= MAX_HERO_LEVEL) invalid('El personaje ya alcanzó el nivel máximo');
+      if (!hero) invalid('Personaje no disponible', 'server.error.account.heroUnavailable');
+      if (hero.lvl >= MAX_HERO_LEVEL) invalid('El personaje ya alcanzó el nivel máximo', 'server.error.account.heroMaxLevel');
       spendCharacterCard(profile, action.hero);
       hero.cardProgress = (hero.cardProgress ?? 0) + 1;
       if (hero.cardProgress >= HERO_LEVEL_CARD_COSTS[hero.lvl]) {
@@ -147,19 +147,19 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
     }
     case 'exchange_gems': {
       const packs = [{ gems: 5, gold: 300 }, { gems: 20, gold: 1300 }, { gems: 50, gold: 3500 }];
-      const pack = packs[index(action.pack, packs.length, 'Paquete')];
-      if (profile.gems < pack.gems) invalid('Gemas insuficientes');
+      const pack = packs[index(action.pack, packs.length, 'Paquete', 'server.error.account.packIndex')];
+      if (profile.gems < pack.gems) invalid('Gemas insuficientes', 'server.error.account.gemsInsufficient');
       profile.gems -= pack.gems; profile.gold += pack.gold;
       break;
     }
     case 'daily_offer':
-      if (now - profile.lastDaily <= 20 * 60 * 60 * 1000) invalid('La oferta diaria aún no está disponible');
+      if (now - profile.lastDaily <= 20 * 60 * 60 * 1000) invalid('La oferta diaria aún no está disponible', 'server.error.account.dailyUnavailable');
       profile.lastDaily = now; profile.gold += 150; profile.gems += 2;
       break;
     case 'tavern_spin': {
       const day = Math.floor(now / DAY);
       if (profile.lastSpin === day) {
-        if (profile.gems < 3) invalid('Gemas insuficientes');
+        if (profile.gems < 3) invalid('Gemas insuficientes', 'server.error.account.gemsInsufficient');
         profile.gems -= 3;
       } else profile.lastSpin = day;
       const prizes = [[50, 0, 30], [100, 0, 25], [200, 0, 15], [500, 0, 5], [0, 1, 15], [0, 3, 8], [0, 5, 2]];
@@ -173,13 +173,13 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
       return { gold: prize[0], gems: prize[1] };
     }
     case 'complete_tutorial':
-      if (profile.tutorialDone) invalid('Tutorial ya completado');
+      if (profile.tutorialDone) invalid('Tutorial ya completado', 'server.error.account.tutorialComplete');
       profile.tutorialDone = true; profile.gold += 400;
       break;
     case 'claim_task': {
-      const task = index(action.task, TASK_GOALS.length, 'Tarea');
+      const task = index(action.task, TASK_GOALS.length, 'Tarea', 'server.error.account.taskIndex');
       rollTasks(profile, Math.floor(now / DAY));
-      if (profile.tasks.claimed[task] || profile.tasks.prog[task] < TASK_GOALS[task]) invalid('Tarea no disponible');
+      if (profile.tasks.claimed[task] || profile.tasks.prog[task] < TASK_GOALS[task]) invalid('Tarea no disponible', 'server.error.account.taskUnavailable');
       const reward = TASK_REWARDS[task];
       profile.tasks.claimed[task] = true;
       profile.gold += reward.gold; profile.gems += reward.gems;
@@ -192,27 +192,27 @@ export function applyAccountAction(profile, action, now = Date.now(), random = r
       try {
         if (action.type === 'decor_update') {
           if (!action.object || typeof action.object !== 'object' || Array.isArray(action.object) ||
-              typeof action.object.piezaId !== 'string' || !Number.isSafeInteger(action.object.unidad)) invalid('Adorno inválido');
+              typeof action.object.piezaId !== 'string' || !Number.isSafeInteger(action.object.unidad)) invalid('Adorno inválido', 'server.error.clan.action.objectInvalid');
           actualizarObjetoPrueba(profile.decoracionPrueba, action.object);
         } else {
-          if (typeof action.piece !== 'string') invalid('Pieza inválida');
+          if (typeof action.piece !== 'string') invalid('Pieza inválida', 'server.error.account.pieceInvalid');
           if (action.type === 'decor_buy') {
             const result = comprarPiezaPrueba(profile.decoracionPrueba, action.piece, profile);
-            if (result === 'saldo-insuficiente') invalid('Oro insuficiente');
+            if (result === 'saldo-insuficiente') invalid('Oro insuficiente', 'server.error.clan.action.insufficientGold');
           } else {
-            if (!Number.isSafeInteger(action.unit)) invalid('Unidad inválida');
+            if (!Number.isSafeInteger(action.unit)) invalid('Unidad inválida', 'server.error.account.unitInvalid');
             if (action.type === 'decor_use') usarPiezaPrueba(profile.decoracionPrueba, action.piece, action.unit);
             else quitarObjetoPrueba(profile.decoracionPrueba, action.piece, action.unit);
           }
         }
       } catch (error) {
-        if (error instanceof DecoracionError) invalid(error.message);
+        if (error instanceof DecoracionError) invalid(error.message, error.errorCode);
         throw error;
       }
       break;
     }
     default:
-      invalid('Acción de cuenta desconocida');
+      invalid('Acción de cuenta desconocida', 'server.error.account.actionUnknown');
   }
   return null;
 }

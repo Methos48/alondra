@@ -6,6 +6,10 @@ Servidor independiente para cuentas, duelos 1 contra 1 o 2 contra 2 y amistosas 
 
 ## Funcionalidad y límites de la prueba
 
+El protocolo conserva `clan` como texto compatible y añade `hasClan` booleano en perfiles, identidades, chat y estados de partida con identidad. Proviene de la pertenencia actual en SQLite; el historial de chat muestra la afiliación actual, no una instantánea histórica. Los estados periódicos sin identidad omiten ambos campos. Los clientes antiguos ignoran el campo y no distinguen la ausencia de un clan llamado «Sin clan»; no se renombra ni migra ningún clan. Resolver esa limitación requiere decidir si se exige actualizar o se cambia la política de nombres.
+
+Si falla la consulta de afiliación en listas e identidades sociales, el servidor registra el error y conserva el texto compatible `Sin clan`, pero omite `hasClan` para indicar que la afiliación es desconocida. Si la consulta no está disponible, registra una advertencia y también omite ese indicador.
+
 La potencia de los poderes combina el nivel del personaje y la mejora de la habilidad: `(1 + 0.05 * (nivel - 1)) * (1 + 0.15 * mejoraHabilidad)`, antes de la ventaja o desventaja del campo. El nivel 1 conserva su potencia base; el nivel 10 añade un 45 %. Las cantidades siguen redondeándose y las duraciones conservan su fórmula. Esta regla coincide con el cliente y debe desplegarse en ambas copias del servidor.
 
 - Acceso por nombre para desarrollo: crea la cuenta si no existe o entra en la existente, sin distinguir mayúsculas. **Cualquiera puede usar cualquier cuenta, incluso una creada antes con contraseña. No usar con cuentas reales ni datos sensibles.**
